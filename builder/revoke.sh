@@ -8,6 +8,15 @@
 # Updates <repo>/v1/revoked.json (sequence + 1) and signs it with
 # MANIFEST_KEY (hvpatch-tool key) or MINISIGN_KEY (minisign). Then publish a
 # fixed level, or point the rings at a level that is not revoked.
+#
+# With the unattended pipeline (docs/pipeline.md) this is only safe once the
+# revocation is in rings/revoked.json in the checkout (committed). A run
+# against the mirror alone can be overwritten by a publish that runs at the
+# same time (rsync --delete), and the entry is then lost.
+#
+#   RINGS_REVOKED=<path>   also write the new list there (unsigned, same
+#                          format; atomic). Use <checkout>/rings/revoked.json
+#                          and commit it (pull request).
 source "$(dirname "$0")/lib.sh"
 REPO=${1:?usage: revoke.sh <repo-root> <kver> <level> <reason>}; KVER=${2:?kver}; LEVEL=${3:?level}; REASON=${4:?reason}
 require hvpatch-tool
@@ -22,4 +31,10 @@ hvpatch-tool revoke --list "$TMP/revoked.json" --module "$KO" --kernel "$KVER" -
 publish_revocations "$TMP/revoked.json" "$LIST"
 SEQ=$REVOCATIONS_SEQUENCE
 log "revoked $KVER level $LEVEL (list sequence $SEQ)"
-log "with the unattended pipeline: commit $LIST as rings/revoked.json (pull request) so the pipeline keeps it"
+if [ -n "${RINGS_REVOKED:-}" ]; then
+  cp "$TMP/revoked.json" "$RINGS_REVOKED.tmp" && mv "$RINGS_REVOKED.tmp" "$RINGS_REVOKED" || die "cannot write $RINGS_REVOKED"
+  log "wrote $RINGS_REVOKED: commit it (pull request) so the pipeline keeps the revocation"
+else
+  log "WARNING: with the unattended pipeline this revocation can be lost if a publish runs at the same time."
+  log "WARNING: set RINGS_REVOKED=<checkout>/rings/revoked.json and commit that file, or commit $LIST as rings/revoked.json"
+fi
