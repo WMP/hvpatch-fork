@@ -209,11 +209,26 @@ MANIFEST_KEY=~/hvpatch-keys/manifest.secret \
 
 Nodes stop loading level 2 and, on their next timer run, put the highest
 cached level below it back (or unload it if there is none). Then publish a
-fixed level 3. With the unattended pipeline, commit the new
-`v1/revoked.json` as `rings/revoked.json` (pull request). Until then the
-pipeline keeps the revocation only if it has seen the list once. The
-list's sequence number only goes up, so an attacker who can only replay
-old files cannot un-revoke anything.
+fixed level 3. With the unattended pipeline, a revocation is safe only
+once it is in `rings/revoked.json` (committed). A `revoke.sh` run against
+the mirror can be overwritten by a publish that runs at the same time, and
+then the entry is lost. So let `revoke.sh` write that file, and commit it
+(pull request):
+
+```bash
+RINGS_REVOKED=~/hvpatch/rings/revoked.json MANIFEST_KEY=... builder/revoke.sh ...
+```
+
+The list's sequence number only goes up, so an attacker who can only replay
+old files cannot un-revoke anything. The pipeline never publishes a list
+that lacks an entry it has seen before.
+
+To remove a wrongly revoked entry, editing and re-signing the list is not
+enough: the pipeline adds the entry back. On the publisher side, delete it
+from `rings/revoked.json` (commit) and from `state/rings/revoked.known.json`
+on the pipeline volume. The next run re-issues the list without it. Nodes
+that saw the entry may keep it. The safer way out is to publish the fix
+again as a new level.
 
 ## 8. Rollout
 

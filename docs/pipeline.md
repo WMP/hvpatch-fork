@@ -45,8 +45,13 @@ also runs `builder/rings.sh`:
   is older than `revocation_max_age_days` (14). `RING_MAINTENANCE=0` stops
   this too. The re-issued list is the union of the mirror's list, every
   list the pipeline has seen before and the checkout's optional
-  `rings/revoked.json`, so a mirror cannot drop a revocation. After
-  `builder/revoke.sh`, commit its `v1/revoked.json` as `rings/revoked.json`.
+  `rings/revoked.json`, so a mirror cannot drop a revocation; `rings.sh`
+  then exits 1, because a list that lost an entry is a rollback signal.
+  A revocation is safe only once it is in `rings/revoked.json` (committed).
+  A `builder/revoke.sh` run against the mirror alone can be overwritten by
+  a publish that runs at the same time. Use `RINGS_REVOKED=<checkout>/rings/revoked.json`
+  with `revoke.sh` and commit that file. A `REVOCATIONS` path that is set
+  must exist; only the default is optional.
 - the published repository is synced from the web server, so `rings.sh`
   trusts none of it: every manifest and `v1/revoked.json` must verify, and
   the time a level spent in a ring and the highest level each ring served
