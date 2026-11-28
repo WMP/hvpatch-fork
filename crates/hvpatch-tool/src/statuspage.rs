@@ -131,12 +131,12 @@ pub fn render(repo: &Repo, title: &str, project: Option<&str>, now: DateTime<Utc
             }
         }
         // The most advanced ring a node can be on: stable, else early, else canary.
-        // Agents unload revoked levels, so those do not count.
-        let Some(m) = RINGS.iter().rev().filter_map(|r| rings.get(*r)).find(|m| !is_revoked(m)) else {
-            let _ =
-                write!(h, "<td>–<br><span class=\"muted\">(all published levels revoked)</span></td><td>–</td></tr>");
+        // If its level is revoked, claim nothing: a lower ring would show fixes it does not have.
+        let m = RINGS.iter().rev().find_map(|r| rings.get(*r)).expect("non-empty");
+        if is_revoked(m) {
+            let _ = write!(h, "<td>–<br><span class=\"muted\">(level {} revoked)</span></td><td>–</td></tr>", m.level);
             continue;
-        };
+        }
         let fixed: Vec<String> = m.fixes.iter().map(|f| cve(&f.id)).collect();
         let reboot: Vec<String> = m
             .not_covered
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_live_skips_revoked_levels() {
+    fn fixed_live_does_not_claim_a_revoked_reference_level() {
         let m = |ring: &str, level, sha: &str, cve: &str| Manifest {
             format: 1,
             kernel: "7.3.5-1-pve".into(),
@@ -295,22 +295,21 @@ mod tests {
         };
         let now = "2026-11-24T12:00:00Z".parse().unwrap();
         let mut rings = BTreeMap::new();
-        rings.insert("canary".to_string(), m("canary", 1, "a", "CVE-B"));
-        rings.insert("stable".to_string(), m("stable", 2, "b", "CVE-A"));
+        rings.insert("canary".to_string(), m("canary", 3, "a", "CVE-C"));
+        rings.insert("stable".to_string(), m("stable", 2, "b", "CVE-S"));
         let mut repo =
             Repo { kernels: BTreeMap::from([("7.3.5-1-pve".to_string(), rings)]), revoked: None, files: vec![] };
+        let html = render(&repo, "t", None, now);
+        assert!(html.contains("CVERecord?id=CVE-S"));
+        assert!(!html.contains("CVERecord?id=CVE-C"));
+
         let mut l = RevocationList::default();
         revoke(&mut l, "b", 2);
-        repo.revoked = Some(l.clone());
-        let html = render(&repo, "t", None, now);
-        assert!(html.contains("CVERecord?id=CVE-B"));
-        assert!(!html.contains("CVERecord?id=CVE-A"));
-        assert!(!html.contains("all published levels revoked"));
-
-        revoke(&mut l, "a", 1);
         repo.revoked = Some(l);
         let html = render(&repo, "t", None, now);
         assert!(!html.contains("CVERecord"));
-        assert!(html.contains("<span class=\"muted\">(all published levels revoked)</span>"));
+        assert!(html.contains("<span class=\"muted\">(level 2 revoked)</span>"));
+        assert!(html.contains("level 2 revoked<br>"));
+        assert!(html.contains("level 3<br>"));
     }
 }
