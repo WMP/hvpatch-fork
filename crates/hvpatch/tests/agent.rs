@@ -1216,3 +1216,20 @@ fn replayed_older_manifest_does_not_roll_the_cache_back() {
     assert_eq!(cached, renewed.expires);
     assert!(cached > original.expires);
 }
+
+#[test]
+fn boot_accepts_the_cache_after_a_crash_between_the_two_renames() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let renewed = renew_level_1(&env, "stable");
+    // Crash state: the renewed signature is in place, the renewed manifest is still `.new`.
+    let repo = env.repo.join("v1").join(KVER).join("stable");
+    let cache = env.cfg.cache_dir().join(KVER).join("1");
+    std::fs::copy(repo.join("manifest.json.minisig"), cache.join("manifest.json.minisig")).unwrap();
+    std::fs::copy(repo.join("manifest.json"), cache.join("manifest.json.new")).unwrap();
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+    assert_eq!(b.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
+}

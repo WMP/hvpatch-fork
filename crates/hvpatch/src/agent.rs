@@ -351,12 +351,19 @@ impl<K: KernelOps> Agent<K> {
         if old.sha256 != new.sha256 || !(new.expires > old.expires || new.ring != old.ring) {
             return;
         }
-        // shortcut: the two files are renamed separately, a crash between them leaves a mismatched pair that boot rejects; use a single-directory swap if that ever matters.
-        let res = write_atomic(&dir.join("manifest.json.minisig"), v.sig.as_bytes())
-            .and_then(|()| write_atomic(&dir.join("manifest.json"), &v.raw));
+        // Signature first: load_cached accepts the old manifest.json.new pair
+        // if a crash leaves the new signature with the old manifest.json.
+        let (man, sig) = (dir.join("manifest.json"), dir.join("manifest.json.minisig"));
+        let (man_new, sig_new) = (dir.join("manifest.json.new"), dir.join("manifest.json.minisig.new"));
+        let _ = std::fs::remove_file(&man_new);
+        let _ = std::fs::remove_file(&sig_new);
+        let res = write_atomic(&man_new, &v.raw)
+            .and_then(|()| write_atomic(&sig_new, v.sig.as_bytes()))
+            .and_then(|()| Ok(std::fs::rename(&sig_new, &sig)?))
+            .and_then(|()| Ok(std::fs::rename(&man_new, &man)?));
         match res {
-            Ok(()) => self.log(format!("refreshed the cached manifest of level {}", v.manifest.level)),
-            Err(e) => self.log(format!("could not refresh the cached manifest of level {}: {e:#}", v.manifest.level)),
+            Ok(()) => self.log(format!("refreshed the cached manifest of level {}", new.level)),
+            Err(e) => self.log(format!("could not refresh the cached manifest of level {}: {e:#}", new.level)),
         }
     }
 
@@ -1206,7 +1213,12 @@ impl<K: KernelOps> Agent<K> {
         let raw =
             std::fs::read(dir.join("manifest.json")).with_context(|| format!("reading cache {}", dir.display()))?;
         let sig = std::fs::read(dir.join("manifest.json.minisig")).context("reading cached signature")?;
-        self.verify_manifest(raw, &sig)
+        // A refresh that crashed between its two renames leaves the new
+        // signature next to the old manifest.json; the new one is in `.new`.
+        self.verify_manifest(raw, &sig).or_else(|e| match std::fs::read(dir.join("manifest.json.new")) {
+            Ok(raw) => self.verify_manifest(raw, &sig),
+            Err(_) => Err(e),
+        })
     }
 
     /// Cached levels for this kernel, highest first.
