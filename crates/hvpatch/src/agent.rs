@@ -340,12 +340,15 @@ impl<K: KernelOps> Agent<K> {
     }
 
     /// A renewed (same module, later `expires`) or re-ringed manifest for the
-    /// active level replaces the cached copy that status and boot read.
+    /// active level replaces the cached copy that status and boot read. An
+    /// older manifest a mirror replays never replaces it.
     /// Best effort: the level stays active if the write fails.
     fn refresh_cached_manifest(&self, release: &str, v: &Verified) {
         let dir = self.cache_dir(release, v.manifest.level);
         let Ok(old) = std::fs::read(dir.join("manifest.json")) else { return };
-        if old == v.raw || Manifest::from_json(&old).map(|o| o.sha256).ok().as_deref() != Some(&v.manifest.sha256) {
+        let Ok(old) = Manifest::from_json(&old) else { return };
+        let new = &v.manifest;
+        if old.sha256 != new.sha256 || !(new.expires > old.expires || new.ring != old.ring) {
             return;
         }
         // shortcut: the two files are renamed separately, a crash between them leaves a mismatched pair that boot rejects; use a single-directory swap if that ever matters.

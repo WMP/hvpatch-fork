@@ -1195,3 +1195,24 @@ fn ring_change_keeps_boot_working_for_the_active_level() {
     let b = env.agent(kernel());
     assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
 }
+
+#[test]
+fn replayed_older_manifest_does_not_roll_the_cache_back() {
+    let env = Env::new();
+    let original = env.publish_level(1);
+    let dir = env.repo.join("v1").join(KVER).join("stable");
+    let (old_json, old_sig) =
+        (std::fs::read(dir.join("manifest.json")).unwrap(), std::fs::read(dir.join("manifest.json.minisig")).unwrap());
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let renewed = renew_level_1(&env, "stable");
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    assert_eq!(a.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
+    // The mirror serves the older, still valid manifest again.
+    std::fs::write(dir.join("manifest.json"), old_json).unwrap();
+    std::fs::write(dir.join("manifest.json.minisig"), old_sig).unwrap();
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    let cached = a.cached_manifest(KVER, 1).unwrap().0.expires;
+    assert_eq!(cached, renewed.expires);
+    assert!(cached > original.expires);
+}
