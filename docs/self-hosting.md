@@ -212,6 +212,15 @@ cached level below it back (or unload it if there is none). Then publish a
 fixed level 3. The list's sequence number only goes up, so an attacker who
 can only replay old files cannot un-revoke anything.
 
+The unattended planner (`builder/plan.sh`) does not rebuild a revoked level
+from the same catalog: after a revocation and a ring rollback it plans a new
+level for that kernel only when something under `catalog/` changed. If the
+level was bad because of `builder/`, `kernels.lock` or the builder image,
+the catalog does not change. Then set `REBUILD_REVOKED=<kernel release>`
+(space-separated for more than one) for one run of the planner. It plans the
+next level once; remove the variable afterwards. The planner logs the skip
+and this hint. The other way is a commit that changes `catalog/`.
+
 ## 8. Rollout
 
 The agent only knows its ring. The fleet order comes from your configuration

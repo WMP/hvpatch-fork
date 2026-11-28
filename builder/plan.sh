@@ -11,10 +11,21 @@
 # above the highest published module file, even if the canary ring serves a
 # lower one (after a revocation).
 #
+# Exception: if that highest level is revoked (v1/revoked.json) and the
+# catalog is the same as when it was built, the kernel is NOT rebuilt: the
+# same input would give the same bad module under a new number. If the level
+# was bad because of builder/, kernels.lock or the builder image, the
+# catalog does not change and nothing else unblocks the kernel: set
+# REBUILD_REVOKED=<kver> for one run (or commit a catalog change). The skip
+# is logged with this hint.
+#
 # Environment:
 #   CATALOG   catalog directory inside a full git clone (default ./catalog)
 #   SERIES    kernel series to serve (default "7.0 7.3")
 #   NEWEST    releases per series (default 2)
+#   REBUILD_REVOKED  kernel releases (space-separated) to plan even when
+#             their highest level is revoked and the catalog is unchanged;
+#             set it for one run only (default none)
 #   STATE     directory for markers of finished attempts; a kernel that
 #             failed or had nothing to livepatch at a catalog commit is not
 #             tried again until the catalog changes (default ./state)
@@ -24,6 +35,10 @@ CATALOG=${CATALOG:-$PWD/catalog}
 SERIES=${SERIES:-"7.0 7.3"}
 NEWEST=${NEWEST:-2}
 STATE=${STATE:-$PWD/state}
+REBUILD_REVOKED=${REBUILD_REVOKED:-}
+for k in $REBUILD_REVOKED; do
+  [[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ ]] || die "REBUILD_REVOKED: bad kernel release: $k"
+done
 require apt-get apt-cache git python3
 mkdir -p "$STATE"
 
@@ -54,6 +69,28 @@ catalog_unchanged() {
     && git -C "$CATALOG" diff --quiet "${1%-dirty}" "$COMMIT" -- .
 }
 
+# is_revoked <kver> <level> <module-file>: v1/revoked.json lists the level
+# (kernel + level) or the module file's sha256. The list comes from the
+# mirror and plan.sh does not verify its signature (rings.sh does): a mirror
+# that hides the entry only brings back the old behaviour (a rebuild that
+# rings.sh will not promote if it knows the revocation); a fake entry only
+# delays a build. A missing or malformed list means "not revoked".
+is_revoked() {
+  local sha=
+  [ -f "$3" ] && [ ! -L "$3" ] && sha=$(sha256sum < "$3" | cut -d' ' -f1)
+  python3 -I -c '
+import json, sys
+kver, level, sha = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+try:
+    for r in json.load(open(sys.argv[1]))["revoked"]:
+        if (r.get("kernel") == kver and type(r.get("level")) is int and r["level"] == level) \
+           or (sha and r.get("sha256") == sha):
+            sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)' "$REPO/v1/revoked.json" "$1" "$2" "$sha" 2>/dev/null
+}
+
 # Collect first: leaving a `cmd | while` loop early would SIGPIPE the
 # producer, and pipefail turns that into a failure.
 KERNELS=()
@@ -80,16 +117,19 @@ for kver in ${KERNELS[@]+"${KERNELS[@]}"}; do
     n=${f##*_p}; n=${n%.ko}
     [[ $n =~ ^[0-9]{1,6}$ ]] && [ "$((10#$n))" -gt "$top" ] && top=$((10#$n))
   done
-  if [ "$top" -gt "$level" ]; then
-    # Canary was moved back (revocation): the catalog may be unchanged since
-    # the level above it, whose code is the revoked one. Do not rebuild it
-    # under a new number, no revocation entry would match it.
+  # The highest level is revoked and the catalog is unchanged since it was
+  # built: do not rebuild it under a new number, no revocation entry would
+  # match it.
+  if is_revoked "$kver" "$top" "$REPO/v1/$kver/${base}_p$top.ko"; then
     for tm in "$REPO/v1/$kver/"*.versions/"$top"-*/manifest.json; do
       if fields=$(manifest_fields "$tm" 2>/dev/null); then
         read -r tl _ tc <<< "$fields"
         if [ "$tl" = "$top" ] && catalog_unchanged "$tc"; then
-          log "$kver: catalog unchanged since level $top ($tc), which canary no longer serves; not rebuilding"
-          continue 2
+          case " $REBUILD_REVOKED " in
+            *" $kver "*) log "$kver: level $top is revoked and the catalog is unchanged; rebuilding (REBUILD_REVOKED)" ;;
+            *) log "$kver: level $top is revoked and the catalog is unchanged since it was built ($tc); not rebuilding. To unblock: set REBUILD_REVOKED=$kver (one run) or change the catalog"
+               continue 2 ;;
+          esac
         fi
       fi
       break

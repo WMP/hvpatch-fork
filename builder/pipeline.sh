@@ -55,6 +55,9 @@
 #   MODULE_KEY, MODULE_CERT, MANIFEST_KEY   as in sign-module.sh / publish.sh
 #   SERIES, NEWEST  passed to plan.sh; the fetch stage reads them too (set
 #                   them for every stage; defaults 7.0 7.3 and 2)
+#   REBUILD_REVOKED passed to plan.sh: kernel releases to rebuild although
+#                   their highest level is revoked and the catalog is
+#                   unchanged (set for one run only)
 #   BUILDER_IMAGE   recorded in the source bundle
 #   TRUST           volume for the plan and checksums (default /trusted)
 #   MANIFEST_PUB    public manifest key for rings.sh (default the checkout's
