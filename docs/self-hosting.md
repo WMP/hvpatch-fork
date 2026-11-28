@@ -212,6 +212,14 @@ cached level below it back (or unload it if there is none). Then publish a
 fixed level 3. The list's sequence number only goes up, so an attacker who
 can only replay old files cannot un-revoke anything.
 
+A node never forgets a revocation it accepted, by module hash and by
+kernel and level, even if a later list does not contain it. A wrong
+revocation (for example a typo in `revoke.sh`) therefore stays on every
+node that saw it. Do not edit `state.json` on the nodes. Publish the same
+fix again as a new level: a new level number has a new name and no list
+entry matches it. The pipeline's planner may need an explicit rebuild for
+that kernel before it makes the new level.
+
 ## 8. Rollout
 
 The agent only knows its ring. The fleet order comes from your configuration

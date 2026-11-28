@@ -17,6 +17,18 @@ All notable changes to this project are documented here. The format follows
   signer pinned to the release workflow at the release tag), signed
   with a separate archive key (`APT_KEY`). See `docs/apt-repository.md`.
 
+### Security
+
+- An agent now keeps every revocation it accepted (`revoked_seen` in
+  `state.json`, for kernels the state still knows and the running one). A
+  later list that lacks an entry, or a list with the same sequence but other
+  content, no longer makes a revoked level loadable. With a list that is
+  not current, the agent now says why (none, unreachable, older, different,
+  too old) when it refuses new loads. A wrong revocation stays: see
+  "Withdrawing a level" in `docs/self-hosting.md`. An older agent drops
+  `revoked_seen` on its next save; after upgrading again only the entries of
+  the current list come back.
+
 ## [0.4.1] - 2026-11-27
 
 Fixes from an outside review (thanks to @WMP), and the CVE watcher.

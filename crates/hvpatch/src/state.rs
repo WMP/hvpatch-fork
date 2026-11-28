@@ -88,8 +88,9 @@ pub struct State {
     pub revocation_sequence: u64,
     /// Every entry of every revocation list this node accepted; lists are
     /// append-only, so a later list that lacks one does not un-revoke it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoked_seen: Vec<klp_core::revocation::Revoked>,
+    /// Keyed by module sha256.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revoked_seen: BTreeMap<String, klp_core::revocation::Revoked>,
 }
 
 /// Keep state for this many kernels; older entries are dropped.
@@ -117,6 +118,15 @@ impl State {
         }
         let data = serde_json::to_vec_pretty(self)?;
         write_atomic(path, &data)
+    }
+
+    /// Drop `revoked_seen` entries of kernels that are neither in the state
+    /// (`save` caps those) nor the running one. True if anything was dropped.
+    pub fn prune_revoked_seen(&mut self, running: &str) -> bool {
+        let before = self.revoked_seen.len();
+        let kernels = &self.kernels;
+        self.revoked_seen.retain(|_, r| r.kernel == running || kernels.contains_key(&r.kernel));
+        self.revoked_seen.len() != before
     }
 
     pub fn kernel(&mut self, release: &str) -> &mut KernelState {
@@ -183,6 +193,25 @@ mod tests {
         assert_eq!(back.kernels.len(), MAX_KERNELS);
         assert!(!back.kernels.contains_key("7.3.0-1-pve"));
         assert_eq!(back.get("7.3.19-1-pve").highest_accepted, 19);
+    }
+
+    #[test]
+    fn revoked_seen_of_forgotten_kernels_is_pruned() {
+        let rev = |kernel: &str| klp_core::revocation::Revoked {
+            sha256: format!("h-{kernel}"),
+            kernel: kernel.into(),
+            level: 1,
+            reason: "test".into(),
+            revoked: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        };
+        let mut s = State::default();
+        s.kernel("known");
+        for k in ["known", "running", "gone"] {
+            s.revoked_seen.insert(format!("h-{k}"), rev(k));
+        }
+        assert!(s.prune_revoked_seen("running"));
+        assert_eq!(s.revoked_seen.keys().collect::<Vec<_>>(), ["h-known", "h-running"]);
+        assert!(!s.prune_revoked_seen("running"));
     }
 
     #[test]

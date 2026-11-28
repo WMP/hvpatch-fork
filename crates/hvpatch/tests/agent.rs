@@ -1014,11 +1014,52 @@ fn revocation_dropped_by_a_later_list_stays_revoked() {
     assert!(matches!(&out, Outcome::Skipped(why) if why.contains("revoked")), "{out:?}");
     assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p1"]);
     assert_eq!(env.state().revocation_sequence, 3);
-    assert_eq!(env.state().revoked_seen[0].sha256, m2.sha256);
+    assert!(env.state().revoked_seen.contains_key(&m2.sha256));
 
     std::fs::remove_dir_all(&env.repo).unwrap();
     let b = env.agent(kernel());
     assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+}
+
+#[test]
+fn boot_skips_a_level_revoked_only_in_revoked_seen() {
+    let env = Env::new();
+    let a = env.agent(kernel());
+    let mut m = vec![];
+    for level in 1..=3 {
+        m.push(env.publish_level(level));
+        a.apply(&explicit()).unwrap();
+    }
+    // Level 2 is revoked by list 1; list 2 drops the entry. Level 3 stays active.
+    env.publish_revocations(&revocations(&[&m[1]], 1));
+    a.apply(&ApplyOpts::default()).unwrap();
+    env.publish_revocations(&revocations(&[], 2));
+    a.apply(&ApplyOpts::default()).unwrap();
+    assert_eq!(env.state().revoked_seen.len(), 1);
+    let sha3 = m[2].sha256.clone();
+    edit_state(&env, |st| {
+        st.kernel(KVER)
+            .quarantined
+            .insert(sha3, hvpatch::state::Quarantine { level: 3, reason: "test".into(), since: now() });
+    });
+    std::fs::remove_dir_all(&env.repo).unwrap();
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+}
+
+#[test]
+fn status_hints_a_level_revoked_only_in_revoked_seen() {
+    let env = Env::new();
+    let m1 = env.publish_level(1);
+    env.publish_revocations(&revocations(&[], 2));
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    // A list that revoked level 1 was accepted earlier; list 2 lacks the entry.
+    edit_state(&env, |st| {
+        st.revoked_seen.insert(m1.sha256.clone(), revocations(&[&m1], 1).revoked[0].clone());
+    });
+    let r = report::collect(&a).unwrap();
+    assert!(r.hints.iter().any(|h| h.contains("the active level 1 is revoked")), "{:?}", r.hints);
 }
 
 #[test]
@@ -1036,7 +1077,7 @@ fn same_sequence_list_with_a_new_revocation_still_revokes() {
     // Same sequence, other content: not trusted as current, but it only revokes more.
     env.publish_revocations(&revocations(&[&m2], 2));
     assert!(a.apply(&ApplyOpts::default()).is_err());
-    assert_eq!(env.state().revoked_seen[0].sha256, m2.sha256);
+    assert!(env.state().revoked_seen.contains_key(&m2.sha256));
     assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p1"]);
 }
 
@@ -1051,7 +1092,9 @@ fn same_sequence_different_list_is_not_trusted() {
     assert!(matches!(a.apply(&explicit()).unwrap(), Outcome::Skipped(_)));
 
     env.publish_revocations(&revocations(&[], 2));
-    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(_))));
+    assert!(
+        matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("different list with the same sequence"))
+    );
     assert!(a.log_lines().iter().any(|l| l.contains("differs from the list accepted with the same sequence")));
     assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p1"]);
 }
@@ -1087,13 +1130,13 @@ fn revocation_list_replay_and_bad_signature() {
     // An older, empty list (replay) does not un-revoke it, and nothing new
     // is loaded while the current list is withheld.
     env.publish_revocations(&revocations(&[], 4));
-    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("not available")));
+    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("serves the older list 4")));
     assert!(a.kernel.active().is_empty());
     assert!(a.log_lines().iter().any(|l| l.contains("older than 5")));
     // Same when the list disappears from the repository.
     std::fs::remove_file(env.repo.join("v1/revoked.json")).unwrap();
     env.publish_level(2);
-    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("not available")));
+    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("the repository has none")));
     assert!(a.kernel.active().is_empty());
     // A tampered list is rejected.
     env.publish_revocations(&revocations(&[&m1], 6));
@@ -1121,7 +1164,7 @@ fn old_revocation_list_blocks_new_loads() {
     // The mirror hides list 2, which revokes level 2: list 1 is 20 days old.
     let env = Env::new();
     let a = stale_list_agent(&env, 20);
-    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("not available")));
+    assert!(matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("more than 14 days ago")));
     assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p1"]);
     assert!(a.log_lines().iter().any(|l| l.contains("withholding")));
 }
