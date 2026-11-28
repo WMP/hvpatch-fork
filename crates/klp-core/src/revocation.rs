@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 pub const FORMAT_VERSION: u32 = 1;
 /// Upper bound for the list on the wire.
 pub const MAX_SIZE: u64 = 1024 * 1024;
+/// Publisher-side cap on `sequence` (12 digits, as rings.sh accepts). Not
+/// part of `validate()`: agents accept any sequence. It stops an unsigned
+/// input from lifting the published sequence towards `u64::MAX` for good.
+pub const MAX_SEQUENCE: u64 = 1_000_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,9 +101,19 @@ impl RevocationList {
     /// Publish the same entries again with a new sequence and issue time,
     /// so that agents can tell the list is current (they refuse new loads
     /// when `issued` is too old).
-    pub fn reissue(&mut self, now: DateTime<Utc>) {
-        self.sequence += 1;
+    /// Fails, and changes nothing, when the new sequence would reach
+    /// `MAX_SEQUENCE`.
+    pub fn reissue(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
+        let next = self.sequence.checked_add(1).filter(|n| *n < MAX_SEQUENCE);
+        self.sequence = next.ok_or_else(|| anyhow::anyhow!("sequence {} is too high to re-issue", self.sequence))?;
         self.issued = now;
+        Ok(())
+    }
+
+    /// Publisher-side sanity check: `sequence` below `MAX_SEQUENCE`.
+    pub fn check_sequence(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.sequence < MAX_SEQUENCE, "sequence {} is not below {MAX_SEQUENCE}", self.sequence);
+        Ok(())
     }
 
     pub fn to_json_pretty(&self) -> String {
@@ -143,8 +157,23 @@ mod tests {
         l.revoke(entry('a', 1), "2026-01-01T00:00:00Z".parse().unwrap());
         let before = l.revoked.clone();
         let now = "2026-02-01T00:00:00Z".parse().unwrap();
-        l.reissue(now);
+        l.reissue(now).unwrap();
         assert_eq!((l.sequence, l.issued, &l.revoked), (2, now, &before));
+        l.validate().unwrap();
+    }
+
+    #[test]
+    fn reissue_refuses_a_too_high_sequence() {
+        let mut l = RevocationList::default();
+        l.revoke(entry('a', 1), Utc::now());
+        l.sequence = MAX_SEQUENCE - 1;
+        assert!(l.reissue(Utc::now()).is_err());
+        assert_eq!(l.sequence, MAX_SEQUENCE - 1);
+        l.sequence = u64::MAX;
+        assert!(l.reissue(Utc::now()).is_err());
+        assert!(l.check_sequence().is_err());
+        l.sequence = MAX_SEQUENCE - 1;
+        l.check_sequence().unwrap();
         l.validate().unwrap();
     }
 

@@ -51,10 +51,12 @@ jobs:
       - run: cargo run --locked -q -p hvpatch-tool -- lint --catalog catalog
       - name: rings/revoked.json (trusted by rings.sh) is a valid list
         run: |
-          [ ! -f rings/revoked.json ] || {
-            tmp=$(mktemp) && cp rings/revoked.json "$tmp" &&
-              cargo run --locked -q -p hvpatch-tool -- merge-revocations --list "$tmp" --from rings/revoked.json
-          }
+          [ ! -f rings/revoked.json ] ||
+            cargo run --locked -q -p hvpatch-tool -- check-revocations --list rings/revoked.json
+      - name: builder/rings.sh keeps revocations (scenarios)
+        run: |
+          cargo build --locked -q -p hvpatch-tool
+          PATH="$PWD/target/debug:$PATH" bash builder/tests/rings-revocations.sh
       - name: fetch the upstream commits named in the catalog
         run: |
           # From git.kernel.org only, which serves nothing but commits

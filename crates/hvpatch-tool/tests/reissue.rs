@@ -96,3 +96,39 @@ fn merge_needs_an_existing_list() {
     assert!(!merge(&list, &[&from]).status.success());
     assert!(!list.exists());
 }
+
+fn check(list: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_hvpatch-tool")).args(["check-revocations", "--list"]).arg(list).output().unwrap()
+}
+
+#[test]
+fn check_prints_the_sequence_and_rejects_bad_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("l.json");
+    assert!(!check(&list).status.success(), "missing");
+    std::fs::write(&list, "{}").unwrap();
+    assert!(!check(&list).status.success(), "invalid");
+    std::fs::write(&list, list_json(7, &['a'])).unwrap();
+    let out = check(&list);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7");
+    std::fs::write(&list, list_json(999_999_999_999, &['a'])).unwrap();
+    assert!(check(&list).status.success(), "highest allowed");
+    std::fs::write(&list, list_json(1_000_000_000_000, &['a'])).unwrap();
+    assert!(!check(&list).status.success(), "cap");
+}
+
+#[test]
+fn sequence_cap_applies_to_reissue_and_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let (list, high) = (dir.path().join("l.json"), dir.path().join("h.json"));
+    let top = list_json(999_999_999_999, &['a']);
+    std::fs::write(&list, &top).unwrap();
+    assert!(!run(&list).status.success(), "reissue would reach the cap");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), top);
+    std::fs::write(&list, list_json(1, &['a'])).unwrap();
+    std::fs::write(&high, list_json(u64::MAX, &['b'])).unwrap();
+    assert!(!merge(&list, &[&high]).status.success(), "--from over the cap");
+    assert!(!merge(&high, &[&list]).status.success(), "--list over the cap");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), list_json(1, &['a']));
+}

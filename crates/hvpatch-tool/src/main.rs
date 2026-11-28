@@ -274,9 +274,16 @@ enum Cmd {
         #[arg(long)]
         list: PathBuf,
     },
+    /// Check that `--list` (unsigned or signed, the signature is not looked
+    /// at) parses, validates and has a sequence below the publisher cap
+    /// (1e12), and print the sequence. For CI on rings/revoked.json.
+    CheckRevocations {
+        #[arg(long)]
+        list: PathBuf,
+    },
     /// Add to `--list` every revoked module of the `--from` lists that it
     /// lacks (sequence becomes the highest of all) and print how many were
-    /// added. For rings.sh: the list it publishes must never drop a module
+    /// added. Lists with a sequence of 1e12 or more are refused. For rings.sh: the list it publishes must never drop a module
     /// revoked earlier, whatever the mirror served. Entries are never
     /// removed. Re-issue and sign afterwards.
     MergeRevocations {
@@ -659,15 +666,26 @@ fn run(cli: Cli) -> Result<bool> {
         Cmd::ReissueRevocations { list } => {
             let mut l =
                 RevocationList::from_json(&read(&list)?).with_context(|| format!("reading {}", list.display()))?;
-            l.reissue(Utc::now());
+            l.check_sequence()?;
+            l.reissue(Utc::now())?;
             l.validate()?;
             write(&list, l.to_json_pretty().as_bytes())?;
             println!("{}", l.sequence);
             Ok(true)
         }
+        Cmd::CheckRevocations { list } => {
+            let l = RevocationList::from_json(&read(&list)?).with_context(|| format!("reading {}", list.display()))?;
+            l.check_sequence().with_context(|| format!("reading {}", list.display()))?;
+            println!("{}", l.sequence);
+            Ok(true)
+        }
         Cmd::MergeRevocations { list, from } => {
-            let load =
-                |p: &Path| RevocationList::from_json(&read(p)?).with_context(|| format!("reading {}", p.display()));
+            let load = |p: &Path| -> Result<RevocationList> {
+                let l = RevocationList::from_json(&read(p)?)?;
+                l.check_sequence()?;
+                Ok(l)
+            };
+            let load = |p: &Path| load(p).with_context(|| format!("reading {}", p.display()));
             let mut l = load(&list)?;
             let mut added = 0;
             for f in &from {
