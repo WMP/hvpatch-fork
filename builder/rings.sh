@@ -25,14 +25,23 @@
 # publishes is the union of the mirror's list, every entry of every verified
 # list it has seen before (STATE/revoked.known.json) and the optional
 # trusted copy (rings/revoked.json in the reviewed checkout, same format,
-# unsigned). So a mirror that serves an older signed list, or an operator
-# revoke that is lost in a race, cannot un-revoke a module: the missing
-# entries are published again. The mirror can only add revocations.
+# unsigned). So a mirror that serves an older signed list cannot un-revoke a
+# module: the missing entries are published again, and rings.sh exits 1
+# (a list that lost an entry is a rollback signal). The mirror can only add
+# revocations.
+#
+# A revoke.sh run against the mirror is NOT safe on its own: if a publish
+# of the pipeline is running at the same time, its push (rsync --delete)
+# can overwrite the list, and the entry reaches neither the mirror nor
+# revoked.known.json. A revocation is safe once it is in rings/revoked.json
+# in the checkout (committed). To remove a wrongly revoked entry, see
+# docs/self-hosting.md section 7.
 #
 # Renewal also covers v1/revoked.json (if there is one): it is re-issued
 # (union of the entries, sequence + 1, new issued time) once it is
 # REVOCATIONS_REISSUE_DAYS (default 3) old, or at once if the mirror's list
-# lacks a revoked module known from elsewhere. Agents refuse to load anything
+# lacks a revoked module known from elsewhere (that also sets the exit code
+# to 1). Agents refuse to load anything
 # new when the list they have is older than revocation_max_age_days
 # (default 14). Runs with PROMOTE=0 too.
 #
@@ -43,8 +52,8 @@
 # usage: rings.sh <repo-root> <manifest-pubkey> <state-dir> [holds-file]
 #                 [trusted-revocations]
 #
-# A trusted-revocations file that does not exist counts as absent (unlike
-# the holds file).
+# An empty holds-file or trusted-revocations argument means none; a
+# non-empty one must exist.
 #
 # MANIFEST_KEY (hvpatch-tool key) or MINISIGN_KEY (minisign) signs.
 # PROMOTE=0 only renews. Exits 1 if anything looked wrong or could not be
@@ -61,7 +70,7 @@ for n in "$EARLY_DAYS" "$STABLE_DAYS" "$RENEW_DAYS" "$VALID_DAYS" "$REISSUE_DAYS
   [[ "$n" =~ ^[0-9]{1,3}$ ]] || die "day counts must be small integers"
 done
 [ -z "$HOLDS" ] || [ -f "$HOLDS" ] || die "holds file $HOLDS not found"
-[ -f "$TRUSTED" ] || TRUSTED=""
+[ -z "$TRUSTED" ] || [ -f "$TRUSTED" ] || die "trusted revocations file $TRUSTED not found"
 mkdir -p "$STATE"
 NOW=$(date -u +%s)
 TMP=$(mktemp -d)
@@ -120,7 +129,11 @@ if [ -f "$LIST" ]; then
   ISSUED=$(date -u -d "$(field "$LIST" issued)" +%s) || die "v1/revoked.json: bad issued"
   cp "$LIST" "$TMP/revoked.json"
   merge_known "$TMP/revoked.json"
-  [ "$ADDED" -eq 0 ] || log "v1/revoked.json lacks $ADDED revoked module(s) known from earlier lists or the trusted copy; publishing them again"
+  if [ "$ADDED" -gt 0 ]; then
+    # Publishing the union is the protection; the exit code flags the rollback.
+    log "v1/revoked.json lacks $ADDED revoked module(s) known from earlier lists or the trusted copy; publishing them again"
+    BAD=1
+  fi
   if [ "$ADDED" -gt 0 ] || [ $(( NOW - ISSUED )) -ge $(( REISSUE_DAYS * 86400 )) ]; then
     if hvpatch-tool reissue-revocations --list "$TMP/revoked.json" >/dev/null \
       && publish_revocations "$TMP/revoked.json" "$LIST" \
