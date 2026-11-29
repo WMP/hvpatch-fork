@@ -266,7 +266,7 @@ mod sys {
         }
         // The members can change between the two calls.
         buf.truncate((got as usize).min(buf.len()));
-        Ok(buf.chunks_exact(4).map(|c| i32::from_ne_bytes(c.try_into().unwrap())).collect())
+        Ok(buf.as_chunks::<4>().0.iter().map(|c| i32::from_ne_bytes(*c)).collect())
     }
 
     pub fn delete_module(name: &str) -> Result<()> {
