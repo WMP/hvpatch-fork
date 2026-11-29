@@ -27,6 +27,15 @@ LIST="$REPO/v1/revoked.json"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 [ -f "$LIST" ] && cp "$LIST" "$TMP/revoked.json"
+# Keep entries that exist only in the checkout; without a mirror list, start from them.
+if [ -n "${RINGS_REVOKED:-}" ] && [ -f "$RINGS_REVOKED" ]; then
+  if [ -f "$TMP/revoked.json" ]; then
+    hvpatch-tool merge-revocations --list "$TMP/revoked.json" --from "$RINGS_REVOKED" >/dev/null
+  else
+    hvpatch-tool check-revocations --list "$RINGS_REVOKED" >/dev/null
+    cp "$RINGS_REVOKED" "$TMP/revoked.json"
+  fi
+fi
 hvpatch-tool revoke --list "$TMP/revoked.json" --module "$KO" --kernel "$KVER" --level "$LEVEL" --reason "$REASON"
 publish_revocations "$TMP/revoked.json" "$LIST"
 SEQ=$REVOCATIONS_SEQUENCE
