@@ -60,6 +60,9 @@
 #   MANIFEST_PUB    public manifest key for rings.sh (default the checkout's
 #                   project-keys/manifest.pub)
 #   HOLDS           promotion holds (default the checkout's rings/holds)
+#   REVOCATIONS     trusted copy of the revocation list (default the
+#                   checkout's rings/revoked.json, used only if it exists;
+#                   a path set here must exist)
 #   RING_MAINTENANCE, PROMOTE, PROMOTE_EARLY_DAYS, PROMOTE_STABLE_DAYS,
 #   RENEW_DAYS, VALID_DAYS, REVOCATIONS_REISSUE_DAYS   as in rings.sh
 #                   (RING_MAINTENANCE=0 also stops the revocation list
@@ -206,7 +209,9 @@ keep_commits() {
 }
 ring_maintenance() {
   [ "${RING_MAINTENANCE:-1}" = 1 ] || return 0
-  "$HERE/rings.sh" "$PUB" "${MANIFEST_PUB:-$SRC/project-keys/manifest.pub}" "$STATE/rings" "${HOLDS:-$SRC/rings/holds}" || return
+  local REVOKED_ARG=${REVOCATIONS:-}
+  [ -n "$REVOKED_ARG" ] || [ ! -f "$SRC/rings/revoked.json" ] || REVOKED_ARG=$SRC/rings/revoked.json
+  "$HERE/rings.sh" "$PUB" "${MANIFEST_PUB:-$SRC/project-keys/manifest.pub}" "$STATE/rings" "${HOLDS:-$SRC/rings/holds}" "$REVOKED_ARG" || return
   status_page
   apt_repo
 }
