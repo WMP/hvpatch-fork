@@ -260,6 +260,15 @@ plans the next level. The entry is bound to the revoked level: when a newer
 level exists, it does nothing. Remove the variable afterwards. The planner logs the skip
 and this hint. The other way is a commit that changes `catalog/`.
 
+A node never forgets a revocation from any verified list, including older
+lists it did not accept as current, by module hash and by
+kernel and level, even if a later list does not contain it. A wrong
+revocation (for example a typo in `revoke.sh`) therefore stays on every
+node that saw it. Do not edit `state.json` on the nodes. Publish the same
+fix again as a new level: a new level number has a new name and no list
+entry matches it. The pipeline's planner may need an explicit rebuild for
+that kernel before it makes the new level.
+
 ## 8. Rollout
 
 The agent only knows its ring. The fleet order comes from your configuration
