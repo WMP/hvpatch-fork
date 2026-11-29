@@ -41,9 +41,9 @@
 # (union of the entries, sequence + 1, new issued time) once it is
 # REVOCATIONS_REISSUE_DAYS (default 3) old, or at once if the mirror's list
 # lacks a revoked module known from elsewhere (an entry from STATE also sets
-# the exit code to 1; one only from the trusted copy does not). Agents refuse to load anything
-# new when the list they have is older than revocation_max_age_days
-# (default 14). Runs with PROMOTE=0 too.
+# the exit code to 1; one only from the trusted copy does not). Agents
+# refuse to load anything new when the list they have is older than
+# revocation_max_age_days (default 14). Runs with PROMOTE=0 too.
 #
 # Nothing is promoted that is revoked or held. The holds file lists
 # "<kernel|*> <level|*> <reason>" per line (# starts a comment); "* * <reason>"
