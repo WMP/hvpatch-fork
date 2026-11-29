@@ -1255,3 +1255,16 @@ fn ring_change_replaces_the_cache_with_the_same_or_a_lower_expiry() {
         assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
     }
 }
+
+#[test]
+fn boot_accepts_the_cache_after_a_crash_on_first_activation() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    // Crash state: the signature is renamed, the manifest is still `.new`.
+    let cache = env.cfg.cache_dir().join(KVER).join("1");
+    std::fs::rename(cache.join("manifest.json"), cache.join("manifest.json.new")).unwrap();
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+}

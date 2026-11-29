@@ -1200,12 +1200,15 @@ impl<K: KernelOps> Agent<K> {
     }
 
     fn load_cached(&self, dir: &Path) -> Result<Verified, ApplyError> {
-        let raw =
-            std::fs::read(dir.join("manifest.json")).with_context(|| format!("reading cache {}", dir.display()))?;
         let sig = std::fs::read(dir.join("manifest.json.minisig")).context("reading cached signature")?;
-        // A refresh that crashed between its two renames leaves the new
-        // signature next to the old manifest.json; the new one is in `.new`.
-        self.verify_manifest(raw, &sig).or_else(|e| {
+        // A write that crashed between its two renames leaves the new signature
+        // next to the old manifest.json (none on first activation); the new
+        // manifest is in `.new`.
+        let first = match std::fs::read(dir.join("manifest.json")) {
+            Ok(raw) => self.verify_manifest(raw, &sig),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("reading cache {}", dir.display())).into()),
+        };
+        first.or_else(|e| {
             // If the fallback fails too, report the first error.
             match std::fs::read(dir.join("manifest.json.new")).map(|new| self.verify_manifest(new, &sig)) {
                 Ok(Ok(v)) => Ok(v),
