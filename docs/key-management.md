@@ -72,7 +72,9 @@ How:
   you enroll.
 - Check with `keyctl list %:.platform` (package `keyutils`) or
   `grep asymmetri /proc/keys` (the type column is cut to 9 characters).
-  `hvpatch check` reads the kernel keyrings (run it as root).
+  `hvpatch check` checks that the certificate is linked into
+  `.builtin_trusted_keys`, `.secondary_trusted_keys`, `.machine` or
+  `.platform` (run it as root).
 
 `mokutil --test-key` and `mokutil --db` can miss a certificate in db: they
 read only the first entry of each signature list. `efi-readvar -v db`

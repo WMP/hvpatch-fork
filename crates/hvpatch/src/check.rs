@@ -208,14 +208,39 @@ impl<K: KernelOps> Checker<'_, K> {
         out
     }
 
-    /// Does the running kernel hold a key with this id? `None`: cannot tell
-    /// (unreadable, or no asymmetric key visible, as for non-root readers).
-    fn kernel_has_key(&self, id: &[u8]) -> Option<bool> {
-        let text = std::fs::read_to_string(self.p("/proc/keys")).ok()?;
+    /// Which keyring the kernel uses for modules holds the key? `Unknown`:
+    /// cannot tell (unreadable, or no such keyring visible, as for non-root
+    /// readers).
+    fn kernel_has_key(&self, id: &[u8]) -> KernelKey {
+        let Ok(text) = std::fs::read_to_string(self.p("/proc/keys")) else {
+            return KernelKey::Unknown;
+        };
         let needle = format!(": {}: ", hex::encode(id));
-        let mut lines = text.lines().filter(|l| l.split_whitespace().nth(7) == Some("asymmetri")).peekable();
-        lines.peek()?;
-        Some(lines.any(|l| l.contains(&needle)))
+        let serial = |l: &str| i32::from_str_radix(l.split_whitespace().next()?, 16).ok();
+        let keys: Vec<i32> = text
+            .lines()
+            .filter(|l| l.split_whitespace().nth(7) == Some("asymmetri") && l.contains(&needle))
+            .filter_map(serial)
+            .collect();
+        let mut read_any = false;
+        for name in TRUSTED_KEYRINGS {
+            let want = format!("{name}:");
+            let Some(ring) = text
+                .lines()
+                .filter(|l| {
+                    l.split_whitespace().nth(7) == Some("keyring") && l.split_whitespace().nth(8) == Some(&want)
+                })
+                .find_map(serial)
+            else {
+                continue;
+            };
+            let Ok(members) = self.agent.kernel.keyring_members(ring) else { continue };
+            read_any = true;
+            if keys.iter().any(|k| members.contains(k)) {
+                return KernelKey::In(name);
+            }
+        }
+        if read_any { KernelKey::Absent } else { KernelKey::Unknown }
     }
 
     fn check_mok(&self) -> Vec<Item> {
@@ -231,7 +256,7 @@ impl<K: KernelOps> Checker<'_, K> {
         };
         let kernel = self.kernel_has_key(&id);
         // mokutil only for what the kernel cannot show: pending, blocked.
-        let mok = if kernel == Some(true) { None } else { mok_state(cert) };
+        let mok = if matches!(kernel, KernelKey::In(_)) { None } else { mok_state(cert) };
         let (level, detail) = mok_verdict(cert, kernel, mok);
         vec![item(level, detail)]
     }
@@ -258,15 +283,32 @@ pub fn cert_key_id(der: &[u8]) -> Option<Vec<u8>> {
     Some(id)
 }
 
+const TRUSTED_KEYRINGS: [&str; 4] = [".builtin_trusted_keys", ".secondary_trusted_keys", ".machine", ".platform"];
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum KernelKey {
+    In(&'static str),
+    Absent,
+    Unknown,
+}
+
 /// The decision of `check_mok`, free of I/O.
-pub fn mok_verdict(cert: &Path, kernel: Option<bool>, mok: Option<MokState>) -> (Level, String) {
+pub fn mok_verdict(cert: &Path, kernel: KernelKey, mok: Option<MokState>) -> (Level, String) {
     let c = cert.display();
     match (kernel, mok) {
-        (Some(true), _) => {
-            (Level::Ok, format!("{c} is trusted by the running kernel (MOK, UEFI db or built-in keyring)"))
+        (KernelKey::In(".platform"), _) => (
+            Level::Ok,
+            format!(
+                "{c} is in the UEFI db (.platform keyring); the kernel uses it for modules only through the \
+                 platform-keyring fallback, which the Proxmox kernels have"
+            ),
+        ),
+        (KernelKey::In(".machine"), _) => {
+            (Level::Ok, format!("{c} is trusted by the running kernel (.machine keyring, MOK)"))
         }
-        (None, Some(MokState::Enrolled)) => (Level::Ok, format!("{c} is enrolled (MOK)")),
-        (None, Some(MokState::InDb)) => (
+        (KernelKey::In(name), _) => (Level::Ok, format!("{c} is trusted by the running kernel ({name})")),
+        (KernelKey::Unknown, Some(MokState::Enrolled)) => (Level::Ok, format!("{c} is enrolled (MOK)")),
+        (KernelKey::Unknown, Some(MokState::InDb)) => (
             Level::Ok,
             format!(
                 "{c} is in the UEFI db; needs a kernel that checks modules against the platform keyring \
@@ -283,22 +325,24 @@ pub fn mok_verdict(cert: &Path, kernel: Option<bool>, mok: Option<MokState>) -> 
         (_, Some(MokState::Blocked(x))) => {
             (Level::Fail, format!("{c} is blocked in {x}; the kernel rejects modules signed with it"))
         }
-        (Some(false), Some(MokState::Enrolled | MokState::InDb)) => (
+        (KernelKey::Absent, Some(MokState::Enrolled | MokState::InDb)) => (
             Level::Warn,
             format!(
                 "{c} is enrolled (MOK / in the UEFI db) but the running kernel has not loaded it; \
                  reboot and run `hvpatch check` again"
             ),
         ),
-        (Some(false), Some(MokState::NotEnrolled) | None) | (None, Some(MokState::NotEnrolled)) => (
-            Level::Fail,
-            format!(
-                "{c} is not trusted by the running kernel; the kernel will reject the modules. \
+        (KernelKey::Absent, Some(MokState::NotEnrolled) | None) | (KernelKey::Unknown, Some(MokState::NotEnrolled)) => {
+            (
+                Level::Fail,
+                format!(
+                    "{c} is not trusted by the running kernel; the kernel will reject the modules. \
                  Run `hvpatch mok enroll` and confirm in MokManager on the next boot, or, without shim, \
                  enroll it into the UEFI db (docs/key-management.md)"
-            ),
-        ),
-        (None, None) => (
+                ),
+            )
+        }
+        (KernelKey::Unknown, None) => (
             Level::Warn,
             "cannot read the kernel keyrings (run as root) and mokutil is not available; \
              cannot check the module certificate"
@@ -357,7 +401,10 @@ mod tests {
 
     fn checker_items(root: &Path, cert: Option<PathBuf>) -> Vec<Item> {
         let cfg = Config { module_cert: cert, repository: String::new(), ..Default::default() };
-        let agent = Agent::new(cfg, FakeKernel::new("7.3.5-1-pve"), None, TrustStore::default());
+        let kernel = FakeKernel::new("7.3.5-1-pve");
+        // Serials as in the /proc/keys fixtures: .platform 1231f03c holds key 3b2c4d5e.
+        kernel.st.borrow_mut().keyrings.insert(0x1231f03c, vec![0x3b2c4d5e]);
+        let agent = Agent::new(cfg, kernel, None, TrustStore::default());
         Checker { agent: &agent, root: root.to_path_buf() }.run()
     }
 
@@ -384,19 +431,21 @@ mod tests {
             assert_eq!(l, level, "{d}");
             assert!(d.contains(phrase), "{d}");
         };
-        has(v(Some(true), None), Level::Ok, "trusted by the running kernel");
-        has(v(Some(false), Some(MokState::Pending)), Level::Warn, "pending");
-        has(v(Some(false), Some(MokState::Blocked("dbx"))), Level::Fail, "blocked in dbx");
-        has(v(Some(false), Some(MokState::Enrolled)), Level::Warn, "has not loaded it");
-        has(v(Some(false), Some(MokState::InDb)), Level::Warn, "has not loaded it");
-        has(v(Some(false), Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
-        has(v(Some(false), None), Level::Fail, "not trusted");
-        has(v(None, Some(MokState::Enrolled)), Level::Ok, "enrolled (MOK)");
-        has(v(None, Some(MokState::InDb)), Level::Ok, "UEFI db");
-        has(v(None, Some(MokState::Pending)), Level::Warn, "pending");
-        has(v(None, Some(MokState::Blocked("MokListX"))), Level::Fail, "blocked in MokListX");
-        has(v(None, Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
-        has(v(None, None), Level::Warn, "mokutil is not available");
+        has(v(KernelKey::In(".platform"), None), Level::Ok, "UEFI db (.platform keyring)");
+        has(v(KernelKey::In(".machine"), None), Level::Ok, ".machine keyring, MOK");
+        has(v(KernelKey::In(".secondary_trusted_keys"), None), Level::Ok, "kernel (.secondary_trusted_keys)");
+        has(v(KernelKey::Absent, Some(MokState::Pending)), Level::Warn, "pending");
+        has(v(KernelKey::Absent, Some(MokState::Blocked("dbx"))), Level::Fail, "blocked in dbx");
+        has(v(KernelKey::Absent, Some(MokState::Enrolled)), Level::Warn, "has not loaded it");
+        has(v(KernelKey::Absent, Some(MokState::InDb)), Level::Warn, "has not loaded it");
+        has(v(KernelKey::Absent, Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
+        has(v(KernelKey::Absent, None), Level::Fail, "not trusted");
+        has(v(KernelKey::Unknown, Some(MokState::Enrolled)), Level::Ok, "enrolled (MOK)");
+        has(v(KernelKey::Unknown, Some(MokState::InDb)), Level::Ok, "UEFI db");
+        has(v(KernelKey::Unknown, Some(MokState::Pending)), Level::Warn, "pending");
+        has(v(KernelKey::Unknown, Some(MokState::Blocked("MokListX"))), Level::Fail, "blocked in MokListX");
+        has(v(KernelKey::Unknown, Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
+        has(v(KernelKey::Unknown, None), Level::Warn, "mokutil is not available");
     }
 
     #[test]
@@ -410,7 +459,7 @@ mod tests {
         std::fs::create_dir_all(t.path().join("proc")).unwrap();
         std::fs::write(
             t.path().join("proc/keys"),
-            "1c0fa4c7 I------     1 perm 1f030000     0     0 keyring   .platform: 2\n\
+            "1231f03c I------     1 perm 1f0b0000     0     0 keyring   .platform: 2\n\
              2a1b3c4d I------     1 perm 1f030000     0     0 asymmetri Other: Kernel key: 0123456789abcdef0123456789abcdef01234567: X509.rsa 01234567 []\n\
              3b2c4d5e I------     1 perm 1f030000     0     0 asymmetri Prepaid-Host: hvpatch module signing: 7af88adb4fcbe96005015c36ca96aa322d2820ff: X509.rsa 2d2820ff []\n",
         )
@@ -418,29 +467,53 @@ mod tests {
         let items = checker_items(t.path(), Some(cert));
         let mok = items.iter().find(|i| i.check == "mok").unwrap();
         assert_eq!(mok.level, Level::Ok, "{}", mok.detail);
+        assert!(mok.detail.contains(".platform"), "{}", mok.detail);
     }
 
     #[test]
     fn kernel_has_key_outcomes() {
         let t = tempfile::tempdir().unwrap();
-        let agent = Agent::new(Config::default(), FakeKernel::new("7.3.5-1-pve"), None, TrustStore::default());
+        let kernel = FakeKernel::new("7.3.5-1-pve");
+        let agent = Agent::new(Config::default(), kernel, None, TrustStore::default());
         let checker = Checker { agent: &agent, root: t.path().to_path_buf() };
+        let rings = |r: &[(i32, &[i32])]| {
+            let mut st = agent.kernel.st.borrow_mut();
+            st.keyrings = r.iter().map(|(k, m)| (*k, m.to_vec())).collect();
+        };
         let id = hex::decode(MODULE_KEY_ID).unwrap();
-        assert_eq!(checker.kernel_has_key(&id), None, "no /proc/keys");
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::Unknown, "no /proc/keys");
         std::fs::create_dir_all(t.path().join("proc")).unwrap();
         let keys = t.path().join("proc/keys");
-        // What a non-root reader sees: no asymmetric key at all.
+        // What a non-root reader sees: no system keyring at all.
         std::fs::write(&keys, "1c0fa4c7 I------     1 perm 3f010000  1000  1000 keyring   _ses: 1\n").unwrap();
-        assert_eq!(checker.kernel_has_key(&id), None);
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::Unknown);
+        // Lines as printed by a 6.x kernel, including a key without SKID.
         std::fs::write(
             &keys,
-            // Lines as printed by a 6.x kernel, including a key without SKID.
-            "1877e4b8 I------     1 perm 1f030000     0     0 asymmetri sforshee: 00b28ddf47aef9cea7: X509.rsa []\n\
-             36993fbc I------     1 perm 1f010000     0     0 asymmetri Microsoft UEFI CA 2023: 81aa6b3244c935bce0d6628af39827421e32497d: X509.rsa 1e32497d []\n",
+            "1231f03c I------     1 perm 1f0b0000     0     0 keyring   .platform: 6\n\
+             3e38df7a I------     2 perm 1f0b0000     0     0 keyring   .builtin_trusted_keys: 5\n\
+             20ce2691 I------     1 perm 1f0f0000     0     0 keyring   .secondary_trusted_keys: 2\n\
+             243fcdb2 I------     2 perm 1f0b0000     0     0 keyring   .machine: empty\n\
+             0c8afdb2 I------     1 perm 1f0f0000     0     0 keyring   .ima: 1\n\
+             36993fbc I------     1 perm 1f010000     0     0 asymmetri Microsoft UEFI CA 2023: 81aa6b3244c935bce0d6628af39827421e32497d: X509.rsa 1e32497d []\n\
+             1877e4b8 I------     1 perm 1f030000     0     0 asymmetri sforshee: 00b28ddf47aef9cea7: X509.rsa []\n\
+             3b2c4d5e I------     1 perm 1f030000     0     0 asymmetri Prepaid-Host: hvpatch module signing: 7af88adb4fcbe96005015c36ca96aa322d2820ff: X509.rsa 2d2820ff []\n",
         )
         .unwrap();
-        assert_eq!(checker.kernel_has_key(&id), Some(false));
-        assert_eq!(checker.kernel_has_key(&hex::decode("00b28ddf47aef9cea7").unwrap()), Some(true));
+        let (platform, builtin, secondary, machine, ima) = (0x1231f03c, 0x3e38df7a, 0x20ce2691, 0x243fcdb2, 0x0c8afdb2);
+        let (ms, sforshee, ours) = (0x36993fbc, 0x1877e4b8, 0x3b2c4d5e);
+        let sforshee_id = hex::decode("00b28ddf47aef9cea7").unwrap();
+        rings(&[(platform, &[ms]), (builtin, &[sforshee]), (secondary, &[]), (machine, &[]), (ima, &[ours])]);
+        // Linked only into .ima: the load would still fail.
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::Absent);
+        assert_eq!(checker.kernel_has_key(&sforshee_id), KernelKey::In(".builtin_trusted_keys"));
+        rings(&[(platform, &[ms, ours]), (builtin, &[]), (secondary, &[]), (machine, &[]), (ima, &[])]);
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::In(".platform"));
+        rings(&[(platform, &[]), (builtin, &[]), (secondary, &[]), (machine, &[ours]), (ima, &[])]);
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::In(".machine"));
+        // Keyrings cannot be read: no verdict.
+        rings(&[]);
+        assert_eq!(checker.kernel_has_key(&id), KernelKey::Unknown);
     }
 
     #[test]
