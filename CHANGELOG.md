@@ -19,12 +19,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
-- An agent now keeps every revocation it accepted (`revoked_seen` in
-  `state.json`, for kernels the state still knows and the running one). A
-  later list that lacks an entry, or a list with the same sequence but other
-  content, no longer makes a revoked level loadable. With a list that is
-  not current, the agent now says why (none, unreachable, older, different,
-  too old) when it refuses new loads. A wrong revocation stays: see
+- An agent now keeps every revocation of every verified list, including
+  older ones it did not accept as current (`revoked_seen` in
+  `state.json`, for kernels the state still knows, the running one and the
+  installed ones). A later list that lacks an entry, or a list with the
+  same sequence but other content, no longer makes a revoked level
+  loadable. With a list that is not current, the agent now says why (none,
+  not fetched, older, different, too old) when it refuses new loads. A wrong revocation stays: see
   "Withdrawing a level" in `docs/self-hosting.md`. An older agent drops
   `revoked_seen` on its next save; after upgrading again only the entries of
   the current list come back.

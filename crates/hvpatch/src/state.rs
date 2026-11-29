@@ -86,9 +86,9 @@ pub struct State {
     pub kernels: BTreeMap<String, KernelState>,
     /// Highest revocation list sequence accepted; older lists are replays.
     pub revocation_sequence: u64,
-    /// Every entry of every revocation list this node accepted; lists are
-    /// append-only, so a later list that lacks one does not un-revoke it.
-    /// Keyed by module sha256.
+    /// Every entry of every verified revocation list, including older ones
+    /// the node did not accept as current; lists are append-only, so a later
+    /// list that lacks one does not un-revoke it. Keyed by module sha256.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revoked_seen: BTreeMap<String, klp_core::revocation::Revoked>,
 }
@@ -120,12 +120,13 @@ impl State {
         write_atomic(path, &data)
     }
 
-    /// Drop `revoked_seen` entries of kernels that are neither in the state
-    /// (`save` caps those) nor the running one. True if anything was dropped.
-    pub fn prune_revoked_seen(&mut self, running: &str) -> bool {
+    /// Drop `revoked_seen` entries of kernels that are not in the state
+    /// (`save` caps those) and not in `keep` (running and installed
+    /// kernels). True if anything was dropped.
+    pub fn prune_revoked_seen(&mut self, keep: &[String]) -> bool {
         let before = self.revoked_seen.len();
         let kernels = &self.kernels;
-        self.revoked_seen.retain(|_, r| r.kernel == running || kernels.contains_key(&r.kernel));
+        self.revoked_seen.retain(|_, r| kernels.contains_key(&r.kernel) || keep.contains(&r.kernel));
         self.revoked_seen.len() != before
     }
 
@@ -206,12 +207,13 @@ mod tests {
         };
         let mut s = State::default();
         s.kernel("known");
-        for k in ["known", "running", "gone"] {
+        for k in ["known", "running", "installed", "gone"] {
             s.revoked_seen.insert(format!("h-{k}"), rev(k));
         }
-        assert!(s.prune_revoked_seen("running"));
-        assert_eq!(s.revoked_seen.keys().collect::<Vec<_>>(), ["h-known", "h-running"]);
-        assert!(!s.prune_revoked_seen("running"));
+        let keep = ["running".to_string(), "installed".to_string()];
+        assert!(s.prune_revoked_seen(&keep));
+        assert_eq!(s.revoked_seen.keys().collect::<Vec<_>>(), ["h-installed", "h-known", "h-running"]);
+        assert!(!s.prune_revoked_seen(&keep));
     }
 
     #[test]

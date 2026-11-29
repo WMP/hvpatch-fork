@@ -436,7 +436,8 @@ impl<K: KernelOps> Agent<K> {
                 "ignoring revocation list {}: older than {} accepted before",
                 list.sequence, state.revocation_sequence
             ));
-            // Signed with the manifest key: its entries can only revoke more.
+            // Verified, so its entries can only revoke more, even though the
+            // list itself is a replay.
             let offered = list.sequence;
             self.remember_revocations(state, list)?;
             return Ok((self.remember_revocations(state, cached)?, Some(StaleList::Replay { offered })));
@@ -476,10 +477,10 @@ impl<K: KernelOps> Agent<K> {
         Ok((self.remember_revocations(state, list)?, None))
     }
 
-    /// Add the entries of a verified list to `state.revoked_seen` (saving
-    /// state when that changed) and return the list extended with every
-    /// entry seen before. Lists are append-only: one that lacks an entry
-    /// does not un-revoke it.
+    /// Add the entries of a verified list (also an older one) to
+    /// `state.revoked_seen` (saving state when that changed) and return the
+    /// list extended with every entry seen before. Lists are append-only:
+    /// one that lacks an entry does not un-revoke it.
     fn remember_revocations(&self, state: &mut State, list: RevocationList) -> Result<RevocationList, ApplyError> {
         let before = state.revoked_seen.len();
         for r in &list.revoked {
@@ -961,8 +962,14 @@ impl<K: KernelOps> Agent<K> {
         k.held = false;
         self.save_phase(state, release, Phase::Active, None)?;
         self.log(format!("{name} is active (level {})", m.level));
-        if state.prune_revoked_seen(release) {
-            state.save(&self.cfg.state_file())?;
+        match self.kernel.installed_kernels() {
+            Ok(mut keep) => {
+                keep.push(release.to_string());
+                if state.prune_revoked_seen(&keep) {
+                    state.save(&self.cfg.state_file())?;
+                }
+            }
+            Err(e) => self.log(format!("not pruning remembered revocations: cannot list installed kernels: {e:#}")),
         }
         self.prune_cache(state, release);
         self.write_runtime_files(release, Some(m));
@@ -1298,7 +1305,14 @@ impl<K: KernelOps> Agent<K> {
             return Ok(Outcome::NothingToLoad);
         };
         let active = self.preflight(false)?;
-        let revoked = self.remember_revocations(&mut state, self.cached_revocations())?;
+        // Read-only state dir: boot must still reload, so a save error is only logged.
+        let revoked = match self.remember_revocations(&mut state, self.cached_revocations()) {
+            Ok(l) => l,
+            Err(e) => {
+                self.log(format!("could not save state: {e}"));
+                with_seen(self.cached_revocations(), &state)
+            }
+        };
         for level in self.cached_levels(&release).into_iter().filter(|l| *l <= desired) {
             let dir = self.cache_dir(&release, level);
             let Ok(v) = self.load_cached(&dir) else { continue };
@@ -1395,7 +1409,7 @@ impl StaleList {
     fn reason(&self, max_age_days: u32) -> String {
         match self {
             Self::Missing => "the repository has none".into(),
-            Self::Unreachable => "the repository is unreachable".into(),
+            Self::Unreachable => "the list could not be fetched (see the log)".into(),
             Self::Replay { offered } => format!("the repository serves the older list {offered}"),
             Self::Diverged => "the repository serves a different list with the same sequence".into(),
             Self::TooOld { issued } => format!(

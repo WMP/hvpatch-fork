@@ -1063,6 +1063,58 @@ fn status_hints_a_level_revoked_only_in_revoked_seen() {
 }
 
 #[test]
+fn older_list_entries_are_remembered() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let m2 = env.publish_level(2);
+    env.publish_revocations(&revocations(&[], 3));
+    a.apply(&explicit()).unwrap();
+    assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p2"]);
+
+    // An older signed list revokes level 2: rejected as a replay, but remembered.
+    env.publish_revocations(&revocations(&[&m2], 2));
+    assert!(matches!(a.apply(&ApplyOpts::default()), Err(ApplyError::Rejected(e)) if e.contains("older list 2")));
+    assert!(env.state().revoked_seen.contains_key(&m2.sha256));
+    assert_eq!(env.state().revocation_sequence, 3);
+}
+
+#[test]
+fn unfetchable_list_is_reported_as_such() {
+    let env = Env::new();
+    let a = stale_list_agent(&env, 0);
+    // A directory where the list should be: not "not found", so not "none".
+    std::fs::remove_file(env.repo.join("v1/revoked.json")).unwrap();
+    std::fs::create_dir(env.repo.join("v1/revoked.json")).unwrap();
+    assert!(
+        matches!(a.apply(&explicit()), Err(ApplyError::Rejected(e)) if e.contains("could not be fetched (see the log)"))
+    );
+    assert_eq!(a.kernel.active(), vec!["klp_hvp_7_3_5_1_p1"]);
+}
+
+#[test]
+fn activate_keeps_revoked_seen_of_installed_kernels() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let m1 = env.publish_level(1);
+    let entry = |kernel: &str, sha: &str| {
+        let mut r = revocations(&[&m1], 1).revoked[0].clone();
+        r.kernel = kernel.into();
+        (sha.to_string(), r)
+    };
+    edit_state(&env, |st| {
+        st.revoked_seen.extend([entry("7.3.10-1-pve", "installed"), entry("6.0.0-1-pve", "gone")]);
+    });
+    a.kernel.st.borrow_mut().installed = vec![KVER.into(), "7.3.10-1-pve".into()];
+    env.publish_level(2);
+    a.apply(&explicit()).unwrap();
+    assert_eq!(env.state().revoked_seen.keys().collect::<Vec<_>>(), ["installed"]);
+}
+
+#[test]
 fn same_sequence_list_with_a_new_revocation_still_revokes() {
     let env = Env::new();
     env.publish_level(1);
