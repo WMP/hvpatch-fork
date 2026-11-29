@@ -1233,3 +1233,25 @@ fn boot_accepts_the_cache_after_a_crash_between_the_two_renames() {
     assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
     assert_eq!(b.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
 }
+
+#[test]
+fn ring_change_replaces_the_cache_with_the_same_or_a_lower_expiry() {
+    for days in [0, 1] {
+        let mut env = Env::new();
+        let original = env.publish_level(1);
+        let mut a = env.agent(kernel());
+        a.apply(&explicit()).unwrap();
+        env.cfg.ring = "canary".into();
+        a.cfg.ring = "canary".into();
+        let mut m = env.manifest(1);
+        m.ring = "canary".into();
+        // The same `expires` as before, or an earlier one.
+        m.expires = original.expires - chrono::Duration::days(days);
+        let ko = ko(&m.module_name, KVER, true);
+        env.publish(m, &ko);
+        assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+        assert_eq!(a.cached_manifest(KVER, 1).unwrap().0.ring, "canary");
+        let b = env.agent(kernel());
+        assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+    }
+}
