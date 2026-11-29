@@ -224,11 +224,31 @@ old files cannot un-revoke anything. The pipeline never publishes a list
 that lacks an entry it has seen before.
 
 To remove a wrongly revoked entry, editing and re-signing the list is not
-enough: the pipeline adds the entry back. On the publisher side, delete it
-from `rings/revoked.json` (commit) and from `state/rings/revoked.known.json`
-on the pipeline volume. The next run re-issues the list without it. Nodes
-that saw the entry may keep it. The safer way out is to publish the fix
-again as a new level.
+enough: `rings.sh` starts from the mirror's list and never removes an entry,
+and it adds back every entry in `rings/revoked.json` and in
+`state/rings/revoked.known.json`. Do these steps in this order:
+
+1. Suspend the pipeline CronJob, so that no run publishes in between (use
+   the name of your CronJob):
+   `kubectl patch cronjob <name> -p '{"spec":{"suspend":true}}'`
+2. On the signing host, make a copy of the list without the entry, issue it
+   again (sequence + 1, new issued time) and publish it:
+
+   ```bash
+   cp /srv/klp/v1/revoked.json /tmp/revoked.json
+   python3 -c 'import json; f="/tmp/revoked.json"; d=json.load(open(f)); d["revoked"]=[r for r in d["revoked"] if not (r["kernel"]=="7.3.5-1-pve" and r["level"]==2)]; json.dump(d,open(f,"w"))'
+   hvpatch-tool reissue-revocations --list /tmp/revoked.json
+   ( source builder/lib.sh; MANIFEST_KEY=~/hvpatch-keys/manifest.secret \
+       publish_revocations /tmp/revoked.json /srv/klp/v1/revoked.json )
+   ```
+3. Commit `rings/revoked.json` without the entry (pull request).
+4. Delete the entry from `state/rings/revoked.known.json` on the pipeline
+   volume (same edit as in step 2).
+5. Resume the CronJob:
+   `kubectl patch cronjob <name> -p '{"spec":{"suspend":false}}'`
+
+Nodes that saw the entry may keep it. The safer way out is to publish the
+fix again as a new level.
 
 ## 8. Rollout
 

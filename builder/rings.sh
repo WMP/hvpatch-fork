@@ -35,7 +35,7 @@
 # can overwrite the list, and the entry reaches neither the mirror nor
 # revoked.known.json. A revocation is safe once it is in rings/revoked.json
 # in the checkout (committed). To remove a wrongly revoked entry, see
-# docs/self-hosting.md section 7.
+# docs/self-hosting.md section 7 (the pipeline never removes an entry itself).
 #
 # Renewal also covers v1/revoked.json (if there is one): it is re-issued
 # (union of the entries, sequence + 1, new issued time) once it is
