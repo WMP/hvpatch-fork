@@ -4,7 +4,7 @@ hvpatch uses two keys with different jobs. Keep them apart.
 
 | Key | Signs | Where it lives | Who needs the public part |
 | --- | --- | --- | --- |
-| **Module key** (X.509, RSA 4096) | the `.ko` (kernel module signature) | build host, read-only in the signing container only | Secure Boot nodes: enrolled as MOK (`hvpatch mok enroll`) |
+| **Module key** (X.509, RSA 4096) | the `.ko` (kernel module signature) | build host, read-only in the signing container only | Secure Boot nodes: enrolled as MOK (`hvpatch mok enroll`) or in the UEFI db |
 | **Manifest key** (Ed25519, minisign) | `manifest.json`, `revoked.json` | signing host, ideally offline | every node: `/etc/hvpatch/trusted.d/*.pub` |
 
 The manifest key is the one that matters most: it decides what every node
@@ -52,10 +52,45 @@ Nodes accept any key in `trusted.d`, so rotation needs no flag day:
 1. Create the new key; on Secure Boot nodes enroll the new certificate
    (`hvpatch mok enroll`, confirm in MokManager at the next reboot).
 2. Build new levels with the new key once the nodes have it.
-3. Remove the old MOK later (`mokutil --delete`).
+3. Remove the old MOK later (`mokutil --delete`). With the UEFI db, enroll
+   and remove the certificate in db the same way.
 
 Levels signed with the old key keep loading as long as its MOK is
 enrolled.
+
+## UEFI db instead of MOK
+
+Use the UEFI db when the node has its own PK, KEK and db and boots without
+shim. The kernel sees MOKs only when shim boots it. Use it also when you
+manage db for a whole fleet.
+
+How:
+
+- Enroll `module-cert.der` into db with the firmware setup UI, or with an
+  authenticated variable update signed by your KEK.
+- The kernel loads db into the `.platform` keyring at boot. Reboot after
+  you enroll.
+- Check with `keyctl list %:.platform` (package `keyutils`) or
+  `grep asymmetri /proc/keys` (the type column is cut to 9 characters).
+  `hvpatch check` reads the kernel keyrings (run it as root).
+
+`mokutil --test-key` and `mokutil --db` can miss a certificate in db: they
+read only the first entry of each signature list. `efi-readvar -v db`
+(package `efitools`) shows all entries.
+
+Risk: the firmware trusts db for every EFI binary, not only for modules.
+Use a dedicated module-signing certificate in db. Never use a key that
+signs bootloaders. Do not put the project's module key
+(`project-keys/module-cert.der`) into db: the pipeline uses it unattended,
+and in db a stolen key could sign a bootloader. Build with your own keys
+instead.
+
+Dependency: the kernel trusts db for modules only through an out-of-tree
+patch (Ubuntu SAUCE "lockdown/KEYS: Make use of platform keyring",
+`debian/patches/0016-...` in proxmox-kernel; present in 7.0 and 7.3).
+Mainline kernels without it reject such modules ("Key was rejected by
+service"). Check `debian/patches/series` again when a new kernel series is
+added.
 
 ## If a key leaks
 
@@ -63,9 +98,10 @@ enrolled.
   (Ansible), publish with a new key, and treat everything signed after the
   suspected leak as untrusted. A revocation list signed with a leaked key
   proves nothing.
-- **Module key:** on Secure Boot nodes, delete its MOK; build and publish
-  new levels with a new key. Nodes still verify manifests, so a leaked
-  module key alone does not get code loaded through hvpatch.
+- **Module key:** on Secure Boot nodes, delete its MOK (or remove it from
+  the UEFI db); build and publish new levels with a new key. Nodes still
+  verify manifests, so a leaked module key alone does not get code loaded
+  through hvpatch.
 
 ## The project's keys
 
@@ -84,4 +120,5 @@ only into the signing container, the manifest key only into the publish
 container; the build container and the mirror have neither. Whoever
 controls that cluster could sign for every node that trusts this key; if
 that is not acceptable for you, build with your own keys. Secure Boot nodes
-enroll `module-cert.der` as MOK (`hvpatch mok enroll`).
+enroll `module-cert.der` as MOK (`hvpatch mok enroll`). Do not put it into
+the UEFI db (see "UEFI db instead of MOK").
