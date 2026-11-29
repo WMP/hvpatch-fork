@@ -209,8 +209,65 @@ MANIFEST_KEY=~/hvpatch-keys/manifest.secret \
 
 Nodes stop loading level 2 and, on their next timer run, put the highest
 cached level below it back (or unload it if there is none). Then publish a
-fixed level 3. The list's sequence number only goes up, so an attacker who
-can only replay old files cannot un-revoke anything.
+fixed level 3. With the unattended pipeline, a revocation is safe only
+once it is in `rings/revoked.json` (committed). A `revoke.sh` run against
+the mirror can be overwritten by a publish that runs at the same time, and
+then the entry is lost. So let `revoke.sh` write that file, and commit it
+(pull request):
+
+```bash
+RINGS_REVOKED=~/hvpatch/rings/revoked.json MANIFEST_KEY=... builder/revoke.sh ...
+```
+
+The list's sequence number only goes up, so an attacker who can only replay
+old files cannot un-revoke anything. The pipeline never publishes a list
+that lacks an entry it has seen before.
+
+To remove a wrongly revoked entry, editing and re-signing the list is not
+enough: `rings.sh` starts from the mirror's list and never removes an entry,
+and it adds back every entry in `rings/revoked.json` and in
+`state/rings/revoked.known.json`. Do these steps in this order:
+
+1. Suspend the pipeline CronJob, so that no run publishes in between (use
+   the name of your CronJob):
+   `kubectl patch cronjob <name> -p '{"spec":{"suspend":true}}'`
+2. On the signing host, make a copy of the list without the entry, issue it
+   again (sequence + 1, new issued time) and publish it:
+
+   ```bash
+   cp /srv/klp/v1/revoked.json /tmp/revoked.json
+   python3 -c 'import json; f="/tmp/revoked.json"; d=json.load(open(f)); d["revoked"]=[r for r in d["revoked"] if not (r["kernel"]=="7.3.5-1-pve" and r["level"]==2)]; json.dump(d,open(f,"w"))'
+   hvpatch-tool reissue-revocations --list /tmp/revoked.json
+   ( source builder/lib.sh; MANIFEST_KEY=~/hvpatch-keys/manifest.secret \
+       publish_revocations /tmp/revoked.json /srv/klp/v1/revoked.json )
+   ```
+3. Commit `rings/revoked.json` without the entry (pull request).
+4. Delete the entry from `state/rings/revoked.known.json` on the pipeline
+   volume (same edit as in step 2).
+5. Resume the CronJob:
+   `kubectl patch cronjob <name> -p '{"spec":{"suspend":false}}'`
+
+Nodes that saw the entry may keep it. The safer way out is to publish the
+fix again as a new level.
+
+The unattended planner (`builder/plan.sh`) does not rebuild a revoked level
+from the same catalog: after a revocation and a ring rollback it plans a new
+level for that kernel only when something under `catalog/` changed. If the
+level was bad because of `builder/`, `kernels.lock` or the builder image,
+the catalog does not change. Then set `REBUILD_REVOKED=<kernel release>:<revoked level>`, for example
+`7.3.5-1-pve:3` (space-separated for more than one), for the planner. It
+plans the next level. The entry is bound to the revoked level: when a newer
+level exists, it does nothing. Remove the variable afterwards. The planner logs the skip
+and this hint. The other way is a commit that changes `catalog/`.
+
+A node never forgets a revocation from any verified list, including older
+lists it did not accept as current, by module hash and by
+kernel and level, even if a later list does not contain it. A wrong
+revocation (for example a typo in `revoke.sh`) therefore stays on every
+node that saw it. Do not edit `state.json` on the nodes. Publish the same
+fix again as a new level: a new level number has a new name and no list
+entry matches it. The pipeline's planner may need an explicit rebuild for
+that kernel before it makes the new level.
 
 ## 8. Rollout
 

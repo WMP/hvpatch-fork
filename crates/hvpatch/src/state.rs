@@ -86,6 +86,11 @@ pub struct State {
     pub kernels: BTreeMap<String, KernelState>,
     /// Highest revocation list sequence accepted; older lists are replays.
     pub revocation_sequence: u64,
+    /// Every entry of every verified revocation list, including older ones
+    /// the node did not accept as current; lists are append-only, so a later
+    /// list that lacks one does not un-revoke it. Keyed by module sha256.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revoked_seen: BTreeMap<String, klp_core::revocation::Revoked>,
 }
 
 /// Keep state for this many kernels; older entries are dropped.
@@ -113,6 +118,16 @@ impl State {
         }
         let data = serde_json::to_vec_pretty(self)?;
         write_atomic(path, &data)
+    }
+
+    /// Drop `revoked_seen` entries of kernels that are not in the state
+    /// (`save` caps those) and not in `keep` (running and installed
+    /// kernels). True if anything was dropped.
+    pub fn prune_revoked_seen(&mut self, keep: &[String]) -> bool {
+        let before = self.revoked_seen.len();
+        let kernels = &self.kernels;
+        self.revoked_seen.retain(|_, r| kernels.contains_key(&r.kernel) || keep.contains(&r.kernel));
+        self.revoked_seen.len() != before
     }
 
     pub fn kernel(&mut self, release: &str) -> &mut KernelState {
@@ -158,6 +173,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_state_without_revoked_seen_loads() {
+        let s: State = serde_json::from_str(r#"{"kernels":{},"revocation_sequence":3}"#).unwrap();
+        assert_eq!(s.revocation_sequence, 3);
+        assert!(s.revoked_seen.is_empty());
+    }
+
+    #[test]
     fn roundtrip_and_prune() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("state.json");
@@ -172,6 +194,26 @@ mod tests {
         assert_eq!(back.kernels.len(), MAX_KERNELS);
         assert!(!back.kernels.contains_key("7.3.0-1-pve"));
         assert_eq!(back.get("7.3.19-1-pve").highest_accepted, 19);
+    }
+
+    #[test]
+    fn revoked_seen_of_forgotten_kernels_is_pruned() {
+        let rev = |kernel: &str| klp_core::revocation::Revoked {
+            sha256: format!("h-{kernel}"),
+            kernel: kernel.into(),
+            level: 1,
+            reason: "test".into(),
+            revoked: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        };
+        let mut s = State::default();
+        s.kernel("known");
+        for k in ["known", "running", "installed", "gone"] {
+            s.revoked_seen.insert(format!("h-{k}"), rev(k));
+        }
+        let keep = ["running".to_string(), "installed".to_string()];
+        assert!(s.prune_revoked_seen(&keep));
+        assert_eq!(s.revoked_seen.keys().collect::<Vec<_>>(), ["h-installed", "h-known", "h-running"]);
+        assert!(!s.prune_revoked_seen(&keep));
     }
 
     #[test]

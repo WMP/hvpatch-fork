@@ -49,6 +49,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo run --locked -q -p hvpatch-tool -- lint --catalog catalog
+      - name: rings/revoked.json (trusted by rings.sh) is a valid list
+        run: |
+          [ ! -f rings/revoked.json ] ||
+            cargo run --locked -q -p hvpatch-tool -- check-revocations --list rings/revoked.json
+      - name: builder/rings.sh keeps revocations (scenarios)
+        run: |
+          cargo build --locked -q -p hvpatch-tool
+          PATH="$PWD/target/debug:$PATH" bash builder/tests/rings-revocations.sh
       - name: fetch the upstream commits named in the catalog
         run: |
           # From git.kernel.org only, which serves nothing but commits

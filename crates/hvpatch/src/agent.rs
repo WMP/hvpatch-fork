@@ -223,15 +223,16 @@ impl<K: KernelOps> Agent<K> {
         }
         self.reconcile(&mut state, &release)?;
         let repo = self.repo.as_ref().ok_or_else(|| anyhow!("no repository configured"))?;
-        let (revoked, fresh) = self.refresh_revocations(repo.as_ref(), &mut state)?;
+        let (revoked, stale) = self.refresh_revocations(repo.as_ref(), &mut state)?;
         self.withdraw_revoked(&mut state, &release, &revoked)?;
         // Once a list was published, a missing one may be a mirror hiding
         // a newer revocation: keep what runs, load nothing new.
-        if !fresh && state.revocation_sequence > 0 {
+        if let Some(why) = stale.filter(|_| state.revocation_sequence > 0) {
             return Err(ApplyError::Rejected(format!(
-                "the revocation list (sequence {} accepted before) is not available from the repository; \
-                 not loading anything new until it is",
-                state.revocation_sequence
+                "no current revocation list (sequence {} accepted before): {}; \
+                 not loading anything new until a current one is published",
+                state.revocation_sequence,
+                why.reason(self.cfg.revocation_max_age_days)
             )));
         }
         let active = self.preflight(opts.replace_foreign)?;
@@ -408,10 +409,16 @@ impl<K: KernelOps> Agent<K> {
     /// apply and whether it is usable as current: fetched just now and not
     /// too old. Without one in the repository (or when it is unreachable)
     /// the cached list applies; a list older than one accepted before is a
-    /// replay and is ignored; a list with a bad signature stops the run. A
+    /// replay and is ignored; so is a list with the sequence of the accepted
+    /// one but other content; a list with a bad signature stops the run. A
     /// list issued longer ago than `revocation_max_age_days` is returned as
-    /// not fresh.
-    fn refresh_revocations(&self, repo: &dyn Repo, state: &mut State) -> Result<(RevocationList, bool), ApplyError> {
+    /// not fresh. Every returned list also holds all entries seen in earlier
+    /// lists (`remember_revocations`): a later list never un-revokes.
+    fn refresh_revocations(
+        &self,
+        repo: &dyn Repo,
+        state: &mut State,
+    ) -> Result<(RevocationList, Option<StaleList>), ApplyError> {
         let cached = self.cached_revocations();
         let mut fetched = None;
         // List and signature are two files: a reader can catch the publisher
@@ -419,10 +426,12 @@ impl<K: KernelOps> Agent<K> {
         for attempt in 0..2 {
             let raw = match repo.get(REVOCATION_LIST, revocation::MAX_SIZE) {
                 Ok(b) => b,
-                Err(RepoError::NotFound(_)) => return Ok((cached, false)),
+                Err(RepoError::NotFound(_)) => {
+                    return Ok((self.remember_revocations(state, cached)?, Some(StaleList::Missing)));
+                }
                 Err(RepoError::Other(e)) => {
                     self.log(format!("revocation list not available ({e:#}); using the cached one"));
-                    return Ok((cached, false));
+                    return Ok((self.remember_revocations(state, cached)?, Some(StaleList::Unreachable)));
                 }
             };
             let sig = repo
@@ -446,7 +455,22 @@ impl<K: KernelOps> Agent<K> {
                 "ignoring revocation list {}: older than {} accepted before",
                 list.sequence, state.revocation_sequence
             ));
-            return Ok((cached, false));
+            // Verified, so its entries can only revoke more, even though the
+            // list itself is a replay.
+            let offered = list.sequence;
+            self.remember_revocations(state, list)?;
+            return Ok((self.remember_revocations(state, cached)?, Some(StaleList::Replay { offered })));
+        }
+        if list.sequence == state.revocation_sequence
+            && cached.sequence == list.sequence
+            && std::fs::read(self.cfg.revocation_file()).is_ok_and(|c| c != raw)
+        {
+            self.log(format!(
+                "revocation list {} differs from the list accepted with the same sequence; keeping the accepted one",
+                list.sequence
+            ));
+            self.remember_revocations(state, list)?;
+            return Ok((self.remember_revocations(state, cached)?, Some(StaleList::Diverged)));
         }
         if list.sequence > state.revocation_sequence || cached.sequence != list.sequence {
             let f = self.cfg.revocation_file();
@@ -466,9 +490,25 @@ impl<K: KernelOps> Agent<K> {
                 list.sequence,
                 list.issued.format("%Y-%m-%d")
             ));
-            return Ok((list, false));
+            let issued = list.issued;
+            return Ok((self.remember_revocations(state, list)?, Some(StaleList::TooOld { issued })));
         }
-        Ok((list, true))
+        Ok((self.remember_revocations(state, list)?, None))
+    }
+
+    /// Add the entries of a verified list (also an older one) to
+    /// `state.revoked_seen` (saving state when that changed) and return the
+    /// list extended with every entry seen before. Lists are append-only:
+    /// one that lacks an entry does not un-revoke it.
+    fn remember_revocations(&self, state: &mut State, list: RevocationList) -> Result<RevocationList, ApplyError> {
+        let before = state.revoked_seen.len();
+        for r in &list.revoked {
+            state.revoked_seen.entry(r.sha256.clone()).or_insert_with(|| r.clone());
+        }
+        if state.revoked_seen.len() != before {
+            state.save(&self.cfg.state_file())?;
+        }
+        Ok(with_seen(list, state))
     }
 
     fn verify_revocations(&self, raw: &[u8], sig: &[u8]) -> anyhow::Result<RevocationList> {
@@ -941,6 +981,15 @@ impl<K: KernelOps> Agent<K> {
         k.held = false;
         self.save_phase(state, release, Phase::Active, None)?;
         self.log(format!("{name} is active (level {})", m.level));
+        match self.kernel.installed_kernels() {
+            Ok(mut keep) => {
+                keep.push(release.to_string());
+                if state.prune_revoked_seen(&keep) {
+                    state.save(&self.cfg.state_file())?;
+                }
+            }
+            Err(e) => self.log(format!("not pruning remembered revocations: cannot list installed kernels: {e:#}")),
+        }
         self.prune_cache(state, release);
         self.write_runtime_files(release, Some(m));
         Ok(())
@@ -1286,7 +1335,14 @@ impl<K: KernelOps> Agent<K> {
             return Ok(Outcome::NothingToLoad);
         };
         let active = self.preflight(false)?;
-        let revoked = self.cached_revocations();
+        // Read-only state dir: boot must still reload, so a save error is only logged.
+        let revoked = match self.remember_revocations(&mut state, self.cached_revocations()) {
+            Ok(l) => l,
+            Err(e) => {
+                self.log(format!("could not save state: {e}"));
+                with_seen(self.cached_revocations(), &state)
+            }
+        };
         for level in self.cached_levels(&release).into_iter().filter(|l| *l <= desired) {
             let dir = self.cache_dir(&release, level);
             let Ok(v) = self.load_cached(&dir) else { continue };
@@ -1382,6 +1438,41 @@ fn write_cached_manifest(dir: &Path, raw: &[u8], sig: &str) -> anyhow::Result<()
     std::fs::rename(&sig_new, &sig_path)?;
     std::fs::rename(&man_new, &man)?;
     Ok(())
+}
+
+/// Why no current revocation list is available (see `refresh_revocations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleList {
+    Missing,
+    Unreachable,
+    Replay { offered: u64 },
+    Diverged,
+    TooOld { issued: DateTime<Utc> },
+}
+
+impl StaleList {
+    fn reason(&self, max_age_days: u32) -> String {
+        match self {
+            Self::Missing => "the repository has none".into(),
+            Self::Unreachable => "the list could not be fetched (see the log)".into(),
+            Self::Replay { offered } => format!("the repository serves the older list {offered}"),
+            Self::Diverged => "the repository serves a different list with the same sequence".into(),
+            Self::TooOld { issued } => format!(
+                "the list was issued {}, more than {max_age_days} days ago (revocation_max_age_days)",
+                issued.format("%Y-%m-%d")
+            ),
+        }
+    }
+}
+
+/// The list extended in memory with the `revoked_seen` entries it lacks.
+pub fn with_seen(mut list: RevocationList, state: &State) -> RevocationList {
+    for r in state.revoked_seen.values() {
+        if !list.revoked.iter().any(|l| l.sha256 == r.sha256) {
+            list.revoked.push(r.clone());
+        }
+    }
+    list
 }
 
 /// The revocation entry for this manifest: by module hash, or by kernel and

@@ -24,7 +24,13 @@ series in `SERIES` (from the Proxmox repository via apt, so the package
 signatures are checked) that have no published level yet, or whose
 published level was built from an older catalog. A kernel that failed, or
 had nothing to livepatch, at a catalog commit is not tried again until the
-catalog changes. Releases missing from `kernels.lock` are built with
+catalog changes. After a revocation and a ring rollback, the planner does
+not rebuild the same catalog for that kernel (the highest published level
+is revoked, the catalog is unchanged since it was built). If the bad level
+came from `builder/`, `kernels.lock` or the builder image, set
+`REBUILD_REVOKED=<kernel release>:<revoked level>` (for example
+`7.3.5-1-pve:3`) for `prepare`; it then plans the next level. The entry
+does nothing once a newer level exists. The skip is logged with this hint. Releases missing from `kernels.lock` are built with
 `AUTO_LOCK=1` from the commit that released them (logged).
 
 ## Rings
@@ -40,10 +46,21 @@ also runs `builder/rings.sh`:
 - every ring manifest that expires within `RENEW_DAYS` (10) is re-signed
   with a new expiry `VALID_DAYS` (30) from now, same level and build time.
   Revoked levels are left to expire.
-- `v1/revoked.json` is re-issued (same entries, sequence + 1) every
+- `v1/revoked.json` is re-issued (sequence + 1) every
   `REVOCATIONS_REISSUE_DAYS` (3): agents load nothing new when their list
   is older than `revocation_max_age_days` (14). `RING_MAINTENANCE=0` stops
-  this too.
+  this too. The re-issued list is the union of the mirror's list, every
+  list the pipeline has seen before and the checkout's optional
+  `rings/revoked.json`, so a mirror cannot drop a revocation; `rings.sh`
+  then exits 1 when the mirror lost an entry it had served (a rollback
+  signal). An entry only in `rings/revoked.json` is published without error.
+  A revocation is safe only once it is in `rings/revoked.json` (committed).
+  A `builder/revoke.sh` run against the mirror alone can be overwritten by
+  a publish that runs at the same time. Use `RINGS_REVOKED=<checkout>/rings/revoked.json`
+  with `revoke.sh` and commit that file. A `REVOCATIONS` path that is set
+  must exist; only the default is optional.
+  To remove a wrongly revoked entry, suspend the CronJob first and follow
+  `docs/self-hosting.md` section 7: the pipeline never removes an entry.
 - the published repository is synced from the web server, so `rings.sh`
   trusts none of it: every manifest and `v1/revoked.json` must verify, and
   the time a level spent in a ring and the highest level each ring served

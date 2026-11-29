@@ -55,11 +55,18 @@
 #   MODULE_KEY, MODULE_CERT, MANIFEST_KEY   as in sign-module.sh / publish.sh
 #   SERIES, NEWEST  passed to plan.sh; the fetch stage reads them too (set
 #                   them for every stage; defaults 7.0 7.3 and 2)
+#   REBUILD_REVOKED passed to plan.sh: <kver>:<level> entries (for
+#                   example 7.3.5-1-pve:3) to rebuild although that level
+#                   is the highest and revoked and the catalog is unchanged;
+#                   it does nothing once a newer level exists
 #   BUILDER_IMAGE   recorded in the source bundle
 #   TRUST           volume for the plan and checksums (default /trusted)
 #   MANIFEST_PUB    public manifest key for rings.sh (default the checkout's
 #                   project-keys/manifest.pub)
 #   HOLDS           promotion holds (default the checkout's rings/holds)
+#   REVOCATIONS     trusted copy of the revocation list (default the
+#                   checkout's rings/revoked.json, used only if it exists;
+#                   a path set here must exist)
 #   RING_MAINTENANCE, PROMOTE, PROMOTE_EARLY_DAYS, PROMOTE_STABLE_DAYS,
 #   RENEW_DAYS, VALID_DAYS, REVOCATIONS_REISSUE_DAYS   as in rings.sh
 #                   (RING_MAINTENANCE=0 also stops the revocation list
@@ -206,7 +213,9 @@ keep_commits() {
 }
 ring_maintenance() {
   [ "${RING_MAINTENANCE:-1}" = 1 ] || return 0
-  "$HERE/rings.sh" "$PUB" "${MANIFEST_PUB:-$SRC/project-keys/manifest.pub}" "$STATE/rings" "${HOLDS:-$SRC/rings/holds}" || return
+  local REVOKED_ARG=${REVOCATIONS:-}
+  [ -n "$REVOKED_ARG" ] || [ ! -f "$SRC/rings/revoked.json" ] || REVOKED_ARG=$SRC/rings/revoked.json
+  "$HERE/rings.sh" "$PUB" "${MANIFEST_PUB:-$SRC/project-keys/manifest.pub}" "$STATE/rings" "${HOLDS:-$SRC/rings/holds}" "$REVOKED_ARG" || return
   status_page
   apt_repo
 }
