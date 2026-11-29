@@ -351,16 +351,7 @@ impl<K: KernelOps> Agent<K> {
         if old.sha256 != new.sha256 || !(new.expires > old.expires || new.ring != old.ring) {
             return;
         }
-        // Signature first: load_cached accepts the old manifest.json.new pair
-        // if a crash leaves the new signature with the old manifest.json.
-        let (man, sig) = (dir.join("manifest.json"), dir.join("manifest.json.minisig"));
-        let (man_new, sig_new) = (dir.join("manifest.json.new"), dir.join("manifest.json.minisig.new"));
-        let _ = std::fs::remove_file(&man_new);
-        let _ = std::fs::remove_file(&sig_new);
-        let res = write_atomic(&man_new, &v.raw)
-            .and_then(|()| write_atomic(&sig_new, v.sig.as_bytes()))
-            .and_then(|()| Ok(std::fs::rename(&sig_new, &sig)?))
-            .and_then(|()| Ok(std::fs::rename(&man_new, &man)?));
+        let res = write_cached_manifest(&dir, &v.raw, &v.sig);
         match res {
             Ok(()) => self.log(format!("refreshed the cached manifest of level {}", new.level)),
             Err(e) => self.log(format!("could not refresh the cached manifest of level {}: {e:#}", new.level)),
@@ -385,8 +376,7 @@ impl<K: KernelOps> Agent<K> {
         }
         let dir = self.cache_dir(release, m.level);
         write_atomic(&dir.join(&m.module), &ko)?;
-        write_atomic(&dir.join("manifest.json"), &v.raw)?;
-        write_atomic(&dir.join("manifest.json.minisig"), v.sig.as_bytes())?;
+        write_cached_manifest(&dir, &v.raw, &v.sig)?;
 
         let file = self.open_verified_module(m, release, &dir)?;
         self.save_phase(state, release, Phase::Verified, None)?;
@@ -1215,9 +1205,12 @@ impl<K: KernelOps> Agent<K> {
         let sig = std::fs::read(dir.join("manifest.json.minisig")).context("reading cached signature")?;
         // A refresh that crashed between its two renames leaves the new
         // signature next to the old manifest.json; the new one is in `.new`.
-        self.verify_manifest(raw, &sig).or_else(|e| match std::fs::read(dir.join("manifest.json.new")) {
-            Ok(raw) => self.verify_manifest(raw, &sig),
-            Err(_) => Err(e),
+        self.verify_manifest(raw, &sig).or_else(|e| {
+            // If the fallback fails too, report the first error.
+            match std::fs::read(dir.join("manifest.json.new")).map(|new| self.verify_manifest(new, &sig)) {
+                Ok(Ok(v)) => Ok(v),
+                _ => Err(e),
+            }
         })
     }
 
@@ -1373,6 +1366,21 @@ impl<K: KernelOps> Agent<K> {
     }
 }
 
+/// Write the cached manifest pair so that a crash at any point leaves a pair
+/// `load_cached` accepts: both `.new` files first, then the signature, then
+/// the manifest (the `.new` manifest still verifies with the new signature).
+fn write_cached_manifest(dir: &Path, raw: &[u8], sig: &str) -> anyhow::Result<()> {
+    let (man, sig_path) = (dir.join("manifest.json"), dir.join("manifest.json.minisig"));
+    let (man_new, sig_new) = (dir.join("manifest.json.new"), dir.join("manifest.json.minisig.new"));
+    let _ = std::fs::remove_file(&man_new);
+    let _ = std::fs::remove_file(&sig_new);
+    write_atomic(&man_new, raw)?;
+    write_atomic(&sig_new, sig.as_bytes())?;
+    std::fs::rename(&sig_new, &sig_path)?;
+    std::fs::rename(&man_new, &man)?;
+    Ok(())
+}
+
 /// The revocation entry for this manifest: by module hash, or by kernel and
 /// level (a level is never published twice with different bytes).
 pub fn revoked_entry<'a>(
@@ -1408,4 +1416,21 @@ fn strip_sympos(f: &str) -> &str {
 
 pub fn sha256_hex(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_signature_is_renamed_before_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (man, sig) = (dir.path().join("manifest.json"), dir.path().join("manifest.json.minisig"));
+        // A non-empty directory makes the manifest rename fail, the signature rename works.
+        std::fs::create_dir_all(man.join("x")).unwrap();
+        std::fs::write(&sig, "old").unwrap();
+        assert!(write_cached_manifest(dir.path(), b"new-manifest", "new-sig").is_err());
+        assert_eq!(std::fs::read_to_string(&sig).unwrap(), "new-sig");
+        assert_eq!(std::fs::read(dir.path().join("manifest.json.new")).unwrap(), b"new-manifest");
+    }
 }
