@@ -24,7 +24,13 @@ series in `SERIES` (from the Proxmox repository via apt, so the package
 signatures are checked) that have no published level yet, or whose
 published level was built from an older catalog. A kernel that failed, or
 had nothing to livepatch, at a catalog commit is not tried again until the
-catalog changes. Releases missing from `kernels.lock` are built with
+catalog changes. After a revocation and a ring rollback, the planner does
+not rebuild the same catalog for that kernel (the highest published level
+is revoked, the catalog is unchanged since it was built). If the bad level
+came from `builder/`, `kernels.lock` or the builder image, set
+`REBUILD_REVOKED=<kernel release>:<revoked level>` (for example
+`7.3.5-1-pve:3`) for `prepare`; it then plans the next level. The entry
+does nothing once a newer level exists. The skip is logged with this hint. Releases missing from `kernels.lock` are built with
 `AUTO_LOCK=1` from the commit that released them (logged).
 
 ## Rings
