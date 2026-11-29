@@ -216,9 +216,10 @@ The unattended planner (`builder/plan.sh`) does not rebuild a revoked level
 from the same catalog: after a revocation and a ring rollback it plans a new
 level for that kernel only when something under `catalog/` changed. If the
 level was bad because of `builder/`, `kernels.lock` or the builder image,
-the catalog does not change. Then set `REBUILD_REVOKED=<kernel release>`
-(space-separated for more than one) for one run of the planner. It plans the
-next level once; remove the variable afterwards. The planner logs the skip
+the catalog does not change. Then set `REBUILD_REVOKED=<kernel release>:<revoked level>`, for example
+`7.3.5-1-pve:3` (space-separated for more than one), for the planner. It
+plans the next level. The entry is bound to the revoked level: when a newer
+level exists, it does nothing. Remove the variable afterwards. The planner logs the skip
 and this hint. The other way is a commit that changes `catalog/`.
 
 ## 8. Rollout

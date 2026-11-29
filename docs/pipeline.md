@@ -28,8 +28,9 @@ catalog changes. After a revocation and a ring rollback, the planner does
 not rebuild the same catalog for that kernel (the highest published level
 is revoked, the catalog is unchanged since it was built). If the bad level
 came from `builder/`, `kernels.lock` or the builder image, set
-`REBUILD_REVOKED=<kernel release>` for one run of `prepare`; it then plans
-the next level. The skip is logged with this hint. Releases missing from `kernels.lock` are built with
+`REBUILD_REVOKED=<kernel release>:<revoked level>` (for example
+`7.3.5-1-pve:3`) for `prepare`; it then plans the next level. The entry
+does nothing once a newer level exists. The skip is logged with this hint. Releases missing from `kernels.lock` are built with
 `AUTO_LOCK=1` from the commit that released them (logged).
 
 ## Rings

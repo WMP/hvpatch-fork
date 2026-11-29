@@ -16,16 +16,18 @@
 # same input would give the same bad module under a new number. If the level
 # was bad because of builder/, kernels.lock or the builder image, the
 # catalog does not change and nothing else unblocks the kernel: set
-# REBUILD_REVOKED=<kver> for one run (or commit a catalog change). The skip
-# is logged with this hint.
+# REBUILD_REVOKED=<kver>:<level> (or commit a catalog change). It binds to the
+# revoked level, so a value left set does nothing once a new level exists.
+# The skip is logged with this hint.
 #
 # Environment:
 #   CATALOG   catalog directory inside a full git clone (default ./catalog)
 #   SERIES    kernel series to serve (default "7.0 7.3")
 #   NEWEST    releases per series (default 2)
-#   REBUILD_REVOKED  kernel releases (space-separated) to plan even when
-#             their highest level is revoked and the catalog is unchanged;
-#             set it for one run only (default none)
+#   REBUILD_REVOKED  <kver>:<level> entries (space-separated), for example
+#             7.3.5-1-pve:3. Plans that kernel although its highest level
+#             is that revoked level and the catalog is unchanged. An entry
+#             for another level does nothing (default none)
 #   STATE     directory for markers of finished attempts; a kernel that
 #             failed or had nothing to livepatch at a catalog commit is not
 #             tried again until the catalog changes (default ./state)
@@ -37,7 +39,7 @@ NEWEST=${NEWEST:-2}
 STATE=${STATE:-$PWD/state}
 REBUILD_REVOKED=${REBUILD_REVOKED:-}
 for k in $REBUILD_REVOKED; do
-  [[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve$ ]] || die "REBUILD_REVOKED: bad kernel release: $k"
+  [[ $k =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-pve:[0-9]{1,6}$ ]] || die "REBUILD_REVOKED: bad entry (want <kver>:<level>): $k"
 done
 require apt-get apt-cache git python3
 mkdir -p "$STATE"
@@ -72,9 +74,11 @@ catalog_unchanged() {
 # is_revoked <kver> <level> <module-file>: v1/revoked.json lists the level
 # (kernel + level) or the module file's sha256. The list comes from the
 # mirror and plan.sh does not verify its signature (rings.sh does): a mirror
-# that hides the entry only brings back the old behaviour (a rebuild that
-# rings.sh will not promote if it knows the revocation); a fake entry only
-# delays a build. A missing or malformed list means "not revoked".
+# that hides the entry only brings back the old behaviour: a rebuild under a
+# new number, which rings.sh promotes because promote() checks only the new
+# level; a fake entry only delays a build until REBUILD_REVOKED or a catalog
+# change. A missing or malformed list means "not revoked"; a malformed
+# element is skipped.
 is_revoked() {
   local sha=
   [ -f "$3" ] && [ ! -L "$3" ] && sha=$(sha256sum < "$3" | cut -d' ' -f1)
@@ -82,12 +86,16 @@ is_revoked() {
 import json, sys
 kver, level, sha = sys.argv[2], int(sys.argv[3]), sys.argv[4]
 try:
-    for r in json.load(open(sys.argv[1]))["revoked"]:
+    revoked = json.load(open(sys.argv[1]))["revoked"]
+except Exception:
+    sys.exit(1)
+for r in revoked if isinstance(revoked, list) else []:
+    try:
         if (r.get("kernel") == kver and type(r.get("level")) is int and r["level"] == level) \
            or (sha and r.get("sha256") == sha):
             sys.exit(0)
-except Exception:
-    pass
+    except Exception:
+        pass
 sys.exit(1)' "$REPO/v1/revoked.json" "$1" "$2" "$sha" 2>/dev/null
 }
 
@@ -126,8 +134,8 @@ for kver in ${KERNELS[@]+"${KERNELS[@]}"}; do
         read -r tl _ tc <<< "$fields"
         if [ "$tl" = "$top" ] && catalog_unchanged "$tc"; then
           case " $REBUILD_REVOKED " in
-            *" $kver "*) log "$kver: level $top is revoked and the catalog is unchanged; rebuilding (REBUILD_REVOKED)" ;;
-            *) log "$kver: level $top is revoked and the catalog is unchanged since it was built ($tc); not rebuilding. To unblock: set REBUILD_REVOKED=$kver (one run) or change the catalog"
+            *" $kver:$top "*) log "$kver: level $top is revoked and the catalog is unchanged; rebuilding (REBUILD_REVOKED)" ;;
+            *) log "$kver: level $top is revoked and the catalog is unchanged since it was built ($tc); not rebuilding. To unblock: set REBUILD_REVOKED=$kver:$top or change the catalog"
                continue 2 ;;
           esac
         fi
