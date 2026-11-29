@@ -40,8 +40,8 @@
 # Renewal also covers v1/revoked.json (if there is one): it is re-issued
 # (union of the entries, sequence + 1, new issued time) once it is
 # REVOCATIONS_REISSUE_DAYS (default 3) old, or at once if the mirror's list
-# lacks a revoked module known from elsewhere (that also sets the exit code
-# to 1). Agents refuse to load anything
+# lacks a revoked module known from elsewhere (an entry from STATE also sets
+# the exit code to 1; one only from the trusted copy does not). Agents refuse to load anything
 # new when the list they have is older than revocation_max_age_days
 # (default 14). Runs with PROMOTE=0 too.
 #
@@ -91,24 +91,28 @@ recorded() {
 record() { echo "$3 $4" > "$STATE/$1.$2.tmp" && mv "$STATE/$1.$2.tmp" "$STATE/$1.$2"; }
 
 # merge_known <file>: add to the list in <file> everything in KNOWN (every
-# verified list seen so far) and the trusted copy, then store the union as
+# verified list seen so far), then the trusted copy, and store the union as
 # the new KNOWN before anything is published, so a failed push loses
-# nothing. Sets ADDED (entries the list lacked). KNOWN is local and
-# unsigned and never shrinks.
+# nothing. Sets ADDED_KNOWN (entries the list lacked that KNOWN had: the
+# mirror dropped something it served, a rollback signal) and ADDED_TRUSTED
+# (further entries from the trusted copy). KNOWN is local and unsigned and
+# never shrinks.
 KNOWN=$STATE/revoked.known.json
 # Also called with each list after it was published, so that KNOWN holds the
 # highest sequence ever published: a mirror that goes back then gets a list
 # above it, not a second, different list with the same sequence.
 store_known() { cp "$1" "$KNOWN.tmp" && mv "$KNOWN.tmp" "$KNOWN" || die "cannot store $KNOWN"; }
 merge_known() {
-  local srcs=()
-  [ ! -f "$KNOWN" ] || srcs+=(--from "$KNOWN")
-  [ -z "$TRUSTED" ] || srcs+=(--from "$TRUSTED")
-  ADDED=0
-  if [ ${#srcs[@]} -gt 0 ]; then
-    ADDED=$(hvpatch-tool merge-revocations --list "$1" "${srcs[@]}") \
+  ADDED_KNOWN=0; ADDED_TRUSTED=0
+  if [ -f "$KNOWN" ]; then
+    ADDED_KNOWN=$(hvpatch-tool merge-revocations --list "$1" --from "$KNOWN") \
       || die "merging revocation lists failed; not promoting or renewing anything"
-    [[ "$ADDED" =~ ^[0-9]{1,9}$ ]] || die "merging revocation lists: bad count"
+    [[ "$ADDED_KNOWN" =~ ^[0-9]{1,9}$ ]] || die "merging revocation lists: bad count"
+  fi
+  if [ -n "$TRUSTED" ]; then
+    ADDED_TRUSTED=$(hvpatch-tool merge-revocations --list "$1" --from "$TRUSTED") \
+      || die "merging revocation lists failed; not promoting or renewing anything"
+    [[ "$ADDED_TRUSTED" =~ ^[0-9]{1,9}$ ]] || die "merging revocation lists: bad count"
   fi
   store_known "$1"
 }
@@ -129,12 +133,13 @@ if [ -f "$LIST" ]; then
   ISSUED=$(date -u -d "$(field "$LIST" issued)" +%s) || die "v1/revoked.json: bad issued"
   cp "$LIST" "$TMP/revoked.json"
   merge_known "$TMP/revoked.json"
-  if [ "$ADDED" -gt 0 ]; then
+  if [ "$ADDED_KNOWN" -gt 0 ]; then
     # Publishing the union is the protection; the exit code flags the rollback.
-    log "v1/revoked.json lacks $ADDED revoked module(s) known from earlier lists or the trusted copy; publishing them again"
+    log "v1/revoked.json lacks $ADDED_KNOWN revoked module(s) known from earlier lists; publishing them again"
     BAD=1
   fi
-  if [ "$ADDED" -gt 0 ] || [ $(( NOW - ISSUED )) -ge $(( REISSUE_DAYS * 86400 )) ]; then
+  [ "$ADDED_TRUSTED" -eq 0 ] || log "publishing $ADDED_TRUSTED revocation(s) from rings/revoked.json"
+  if [ $(( ADDED_KNOWN + ADDED_TRUSTED )) -gt 0 ] || [ $(( NOW - ISSUED )) -ge $(( REISSUE_DAYS * 86400 )) ]; then
     if hvpatch-tool reissue-revocations --list "$TMP/revoked.json" >/dev/null \
       && publish_revocations "$TMP/revoked.json" "$LIST" \
       && store_known "$TMP/revoked.json"; then

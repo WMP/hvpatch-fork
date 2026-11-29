@@ -46,7 +46,8 @@ also runs `builder/rings.sh`:
   this too. The re-issued list is the union of the mirror's list, every
   list the pipeline has seen before and the checkout's optional
   `rings/revoked.json`, so a mirror cannot drop a revocation; `rings.sh`
-  then exits 1, because a list that lost an entry is a rollback signal.
+  then exits 1 when the mirror lost an entry it had served (a rollback
+  signal). An entry only in `rings/revoked.json` is published without error.
   A revocation is safe only once it is in `rings/revoked.json` (committed).
   A `builder/revoke.sh` run against the mirror alone can be overwritten by
   a publish that runs at the same time. Use `RINGS_REVOKED=<checkout>/rings/revoked.json`
