@@ -292,6 +292,7 @@ impl<K: KernelOps> Agent<K> {
         let mut warnings = match self.decide(m, &state, active.as_ref().map(|a| a.1), Mode::Fetch, opts)? {
             Go::Apply(w) => w,
             Go::AlreadyActive => {
+                self.refresh_cached_manifest(&release, &v);
                 self.mark_active(&mut state, &release, m)?;
                 return Ok(Outcome::AlreadyActive { level: m.level });
             }
@@ -339,6 +340,25 @@ impl<K: KernelOps> Agent<K> {
         Err(last.expect("two attempts"))
     }
 
+    /// A renewed (same module, later `expires`) or re-ringed manifest for the
+    /// active level replaces the cached copy that status and boot read. An
+    /// older manifest a mirror replays never replaces it.
+    /// Best effort: the level stays active if the write fails.
+    fn refresh_cached_manifest(&self, release: &str, v: &Verified) {
+        let dir = self.cache_dir(release, v.manifest.level);
+        let Ok(old) = std::fs::read(dir.join("manifest.json")) else { return };
+        let Ok(old) = Manifest::from_json(&old) else { return };
+        let new = &v.manifest;
+        if old.sha256 != new.sha256 || !(new.expires > old.expires || new.ring != old.ring) {
+            return;
+        }
+        let res = write_cached_manifest(&dir, &v.raw, &v.sig);
+        match res {
+            Ok(()) => self.log(format!("refreshed the cached manifest of level {}", new.level)),
+            Err(e) => self.log(format!("could not refresh the cached manifest of level {}: {e:#}", new.level)),
+        }
+    }
+
     /// Everything after the manifest was accepted. Returns extra warnings.
     fn download_and_activate(
         &self,
@@ -357,8 +377,7 @@ impl<K: KernelOps> Agent<K> {
         }
         let dir = self.cache_dir(release, m.level);
         write_atomic(&dir.join(&m.module), &ko)?;
-        write_atomic(&dir.join("manifest.json"), &v.raw)?;
-        write_atomic(&dir.join("manifest.json.minisig"), v.sig.as_bytes())?;
+        write_cached_manifest(&dir, &v.raw, &v.sig)?;
 
         let file = self.open_verified_module(m, release, &dir)?;
         self.save_phase(state, release, Phase::Verified, None)?;
@@ -1230,10 +1249,21 @@ impl<K: KernelOps> Agent<K> {
     }
 
     fn load_cached(&self, dir: &Path) -> Result<Verified, ApplyError> {
-        let raw =
-            std::fs::read(dir.join("manifest.json")).with_context(|| format!("reading cache {}", dir.display()))?;
         let sig = std::fs::read(dir.join("manifest.json.minisig")).context("reading cached signature")?;
-        self.verify_manifest(raw, &sig)
+        // A write that crashed between its two renames leaves the new signature
+        // next to the old manifest.json (none on first activation); the new
+        // manifest is in `.new`.
+        let first = match std::fs::read(dir.join("manifest.json")) {
+            Ok(raw) => self.verify_manifest(raw, &sig),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("reading cache {}", dir.display())).into()),
+        };
+        first.or_else(|e| {
+            // If the fallback fails too, report the first error.
+            match std::fs::read(dir.join("manifest.json.new")).map(|new| self.verify_manifest(new, &sig)) {
+                Ok(Ok(v)) => Ok(v),
+                _ => Err(e),
+            }
+        })
     }
 
     /// Cached levels for this kernel, highest first.
@@ -1395,6 +1425,21 @@ impl<K: KernelOps> Agent<K> {
     }
 }
 
+/// Write the cached manifest pair so that a crash at any point leaves a pair
+/// `load_cached` accepts: both `.new` files first, then the signature, then
+/// the manifest (the `.new` manifest still verifies with the new signature).
+fn write_cached_manifest(dir: &Path, raw: &[u8], sig: &str) -> anyhow::Result<()> {
+    let (man, sig_path) = (dir.join("manifest.json"), dir.join("manifest.json.minisig"));
+    let (man_new, sig_new) = (dir.join("manifest.json.new"), dir.join("manifest.json.minisig.new"));
+    let _ = std::fs::remove_file(&man_new);
+    let _ = std::fs::remove_file(&sig_new);
+    write_atomic(&man_new, raw)?;
+    write_atomic(&sig_new, sig.as_bytes())?;
+    std::fs::rename(&sig_new, &sig_path)?;
+    std::fs::rename(&man_new, &man)?;
+    Ok(())
+}
+
 /// Why no current revocation list is available (see `refresh_revocations`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleList {
@@ -1465,4 +1510,21 @@ fn strip_sympos(f: &str) -> &str {
 
 pub fn sha256_hex(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_signature_is_renamed_before_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (man, sig) = (dir.path().join("manifest.json"), dir.path().join("manifest.json.minisig"));
+        // A non-empty directory makes the manifest rename fail, the signature rename works.
+        std::fs::create_dir_all(man.join("x")).unwrap();
+        std::fs::write(&sig, "old").unwrap();
+        assert!(write_cached_manifest(dir.path(), b"new-manifest", "new-sig").is_err());
+        assert_eq!(std::fs::read_to_string(&sig).unwrap(), "new-sig");
+        assert_eq!(std::fs::read(dir.path().join("manifest.json.new")).unwrap(), b"new-manifest");
+    }
 }

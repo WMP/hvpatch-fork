@@ -1315,3 +1315,112 @@ fn ring_pointing_back_to_the_active_level_is_already_active() {
     assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
     assert_eq!(env.state().get(KVER).highest_accepted, 2);
 }
+
+/// Re-sign level 1 with the same module and a later `expires` (and `ring`), like builder/rings.sh.
+fn renew_level_1(env: &Env, ring: &str) -> Manifest {
+    let mut m = env.manifest(1);
+    m.ring = ring.into();
+    m.expires = "2027-01-23T09:00:00Z".parse().unwrap();
+    let ko = ko(&m.module_name, KVER, true);
+    env.publish(m, &ko)
+}
+
+#[test]
+fn renewed_manifest_refreshes_the_cache_of_the_active_level() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let renewed = renew_level_1(&env, "stable");
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    assert_eq!(a.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
+}
+
+#[test]
+fn ring_change_keeps_boot_working_for_the_active_level() {
+    let mut env = Env::new();
+    env.publish_level(1);
+    let mut a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    // The node moves to the canary ring, which serves the same level.
+    env.cfg.ring = "canary".into();
+    a.cfg.ring = "canary".into();
+    renew_level_1(&env, "canary");
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    // After a reboot: fresh kernel, fresh agent.
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+}
+
+#[test]
+fn replayed_older_manifest_does_not_roll_the_cache_back() {
+    let env = Env::new();
+    let original = env.publish_level(1);
+    let dir = env.repo.join("v1").join(KVER).join("stable");
+    let (old_json, old_sig) =
+        (std::fs::read(dir.join("manifest.json")).unwrap(), std::fs::read(dir.join("manifest.json.minisig")).unwrap());
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let renewed = renew_level_1(&env, "stable");
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    assert_eq!(a.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
+    // The mirror serves the older, still valid manifest again.
+    std::fs::write(dir.join("manifest.json"), old_json).unwrap();
+    std::fs::write(dir.join("manifest.json.minisig"), old_sig).unwrap();
+    assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+    let cached = a.cached_manifest(KVER, 1).unwrap().0.expires;
+    assert_eq!(cached, renewed.expires);
+    assert!(cached > original.expires);
+}
+
+#[test]
+fn boot_accepts_the_cache_after_a_crash_between_the_two_renames() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    let renewed = renew_level_1(&env, "stable");
+    // Crash state: the renewed signature is in place, the renewed manifest is still `.new`.
+    let repo = env.repo.join("v1").join(KVER).join("stable");
+    let cache = env.cfg.cache_dir().join(KVER).join("1");
+    std::fs::copy(repo.join("manifest.json.minisig"), cache.join("manifest.json.minisig")).unwrap();
+    std::fs::copy(repo.join("manifest.json"), cache.join("manifest.json.new")).unwrap();
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+    assert_eq!(b.cached_manifest(KVER, 1).unwrap().0.expires, renewed.expires);
+}
+
+#[test]
+fn ring_change_replaces_the_cache_with_the_same_or_a_lower_expiry() {
+    for days in [0, 1] {
+        let mut env = Env::new();
+        let original = env.publish_level(1);
+        let mut a = env.agent(kernel());
+        a.apply(&explicit()).unwrap();
+        env.cfg.ring = "canary".into();
+        a.cfg.ring = "canary".into();
+        let mut m = env.manifest(1);
+        m.ring = "canary".into();
+        // The same `expires` as before, or an earlier one.
+        m.expires = original.expires - chrono::Duration::days(days);
+        let ko = ko(&m.module_name, KVER, true);
+        env.publish(m, &ko);
+        assert_eq!(a.apply(&ApplyOpts::default()).unwrap(), Outcome::AlreadyActive { level: 1 });
+        assert_eq!(a.cached_manifest(KVER, 1).unwrap().0.ring, "canary");
+        let b = env.agent(kernel());
+        assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+    }
+}
+
+#[test]
+fn boot_accepts_the_cache_after_a_crash_on_first_activation() {
+    let env = Env::new();
+    env.publish_level(1);
+    let a = env.agent(kernel());
+    a.apply(&explicit()).unwrap();
+    // Crash state: the signature is renamed, the manifest is still `.new`.
+    let cache = env.cfg.cache_dir().join(KVER).join("1");
+    std::fs::rename(cache.join("manifest.json"), cache.join("manifest.json.new")).unwrap();
+    let b = env.agent(kernel());
+    assert!(matches!(b.boot().unwrap(), Outcome::Applied { level: 1, .. }));
+}
