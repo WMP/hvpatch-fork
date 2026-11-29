@@ -61,8 +61,12 @@ hvpatch-tool verify --pubkey k.pub "$LIST" >/dev/null || { echo "FAIL: republish
 # Trusted file adds an entry the mirror lacks.
 put 5 a b
 body 1 c > trusted.json; run "$T/trusted.json"
-expect "trusted entry: exit code" "$RC" 1
-expect "trusted entry published" "$(shas "$LIST")" "seq 6 entries abc"
+expect "trusted-only entry: exit code" "$RC" 0
+expect "trusted-only entry published" "$(shas "$LIST")" "seq 6 entries abc"
+# KNOWN has c now: the mirror dropping it is a rollback again.
+put 7 a b; run "$T/trusted.json"
+expect "dropped entry with trusted file: exit code" "$RC" 1
+expect "dropped entry with trusted file: republished" "$(shas "$LIST")" "seq 8 entries abc"
 
 # An explicit trusted path that does not exist is an error.
 before=$(shas "$LIST"); run "$T/nope.json"
@@ -94,6 +98,24 @@ expect "reissue: first" "$(shas "$LIST")" "seq 6 entries a"
 put 5 a; REVOCATIONS_REISSUE_DAYS=0 run
 expect "mirror went back: exit code" "$RC" 0
 expect "mirror went back: next sequence" "$(shas "$LIST")" "seq 7 entries a"
+
+# revoke.sh keeps an entry that exists only in RINGS_REVOKED (checkout).
+REV=$HERE/../revoke.sh
+rm -rf "$LIST" "$LIST.minisig"
+mkdir -p "$REPO/v1/7.3.5-1-pve"
+name=$(hvpatch-tool module-name --kernel 7.3.5-1-pve --level 2)
+echo dummy > "$REPO/v1/7.3.5-1-pve/$name.ko" # its sha256 starts with d
+put 1 a
+body 1 c > checkout.json
+RINGS_REVOKED=$T/checkout.json bash "$REV" "$REPO" 7.3.5-1-pve 2 test > "$T/out" 2>&1; RC=$?
+expect "revoke.sh: exit code" "$RC" 0
+expect "revoke.sh: published list" "$(shas "$LIST")" "seq 2 entries acd"
+expect "revoke.sh: RINGS_REVOKED" "$(shas "$T/checkout.json")" "seq 2 entries acd"
+# No list on the mirror: start from RINGS_REVOKED.
+rm -f "$LIST" "$LIST.minisig"; body 1 c > checkout.json
+RINGS_REVOKED=$T/checkout.json bash "$REV" "$REPO" 7.3.5-1-pve 2 test > "$T/out" 2>&1; RC=$?
+expect "revoke.sh without mirror list: exit code" "$RC" 0
+expect "revoke.sh without mirror list: published list" "$(shas "$LIST")" "seq 2 entries cd"
 
 [ "$FAIL" = 0 ] && echo "rings-revocations: ok"
 exit "$FAIL"
