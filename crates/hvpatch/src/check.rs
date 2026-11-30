@@ -328,8 +328,10 @@ pub fn mok_verdict(cert: &Path, kernel: KernelKey, mok: Option<MokState>) -> (Le
         (KernelKey::Absent, Some(MokState::Enrolled | MokState::InDb)) => (
             Level::Warn,
             format!(
-                "{c} is enrolled (MOK / in the UEFI db) but the running kernel has not loaded it; \
-                 reboot and run `hvpatch check` again"
+                "{c} is enrolled (MOK / in the UEFI db) but the running kernel has not loaded it. \
+                 The kernel reads MOK and db only at boot: if the node has not rebooted since the \
+                 enrollment, reboot; otherwise check the boot log (`journalctl -k -b | grep -i x.509`), \
+                 dbx and MokIgnoreDB"
             ),
         ),
         (KernelKey::Absent, Some(MokState::NotEnrolled) | None) | (KernelKey::Unknown, Some(MokState::NotEnrolled)) => {
@@ -354,7 +356,7 @@ pub fn mok_verdict(cert: &Path, kernel: KernelKey, mok: Option<MokState>) -> (Le
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MokState {
     Enrolled,
-    /// In the UEFI db (mokutil reports it, but can miss some entries).
+    /// In the firmware's UEFI db; the running kernel may not have loaded it yet.
     InDb,
     /// Imported with `mokutil --import`, waiting for confirmation in
     /// MokManager on the next boot.

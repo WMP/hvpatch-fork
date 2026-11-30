@@ -76,9 +76,14 @@ How:
   `.builtin_trusted_keys`, `.secondary_trusted_keys`, `.machine` or
   `.platform` (run it as root).
 
-`mokutil --test-key` and `mokutil --db` can miss a certificate in db: they
-read only the first entry of each signature list. `efi-readvar -v db`
-(package `efitools`) shows all entries.
+`mokutil --test-key` reports the firmware's db, not what the running
+kernel loaded: a certificate added to db after the last boot is "already
+in db" for mokutil, but the kernel uses it only after the next reboot.
+`hvpatch check` reports this case as a warning. If the certificate is
+still missing from `.platform` after a reboot, look for "Problem loading
+X.509 certificate" in the boot log, and check dbx and `MokIgnoreDB`. `mokutil --db` may also
+not list every entry; `efi-readvar -v db` (package `efitools`) shows all
+of them.
 
 Risk: the firmware trusts db for every EFI binary, not only for modules.
 Use a dedicated module-signing certificate in db. Never use a key that
