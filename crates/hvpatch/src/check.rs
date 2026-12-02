@@ -308,11 +308,12 @@ pub fn mok_verdict(cert: &Path, kernel: KernelKey, mok: Option<MokState>) -> (Le
         }
         (KernelKey::In(name), _) => (Level::Ok, format!("{c} is trusted by the running kernel ({name})")),
         (KernelKey::Unknown, Some(MokState::Enrolled)) => (Level::Ok, format!("{c} is enrolled (MOK)")),
+        // In db does not prove the kernel loaded it (e.g. added after boot).
         (KernelKey::Unknown, Some(MokState::InDb)) => (
-            Level::Ok,
+            Level::Warn,
             format!(
-                "{c} is in the UEFI db; needs a kernel that checks modules against the platform keyring \
-                 (the Proxmox kernels do)"
+                "{c} is in the UEFI db, but whether the running kernel loaded it cannot be confirmed \
+                 without reading its keyrings; run `hvpatch check` as root"
             ),
         ),
         (_, Some(MokState::Pending)) => (
@@ -443,7 +444,7 @@ mod tests {
         has(v(KernelKey::Absent, Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
         has(v(KernelKey::Absent, None), Level::Fail, "not trusted");
         has(v(KernelKey::Unknown, Some(MokState::Enrolled)), Level::Ok, "enrolled (MOK)");
-        has(v(KernelKey::Unknown, Some(MokState::InDb)), Level::Ok, "UEFI db");
+        has(v(KernelKey::Unknown, Some(MokState::InDb)), Level::Warn, "run `hvpatch check` as root");
         has(v(KernelKey::Unknown, Some(MokState::Pending)), Level::Warn, "pending");
         has(v(KernelKey::Unknown, Some(MokState::Blocked("MokListX"))), Level::Fail, "blocked in MokListX");
         has(v(KernelKey::Unknown, Some(MokState::NotEnrolled)), Level::Fail, "not trusted");
